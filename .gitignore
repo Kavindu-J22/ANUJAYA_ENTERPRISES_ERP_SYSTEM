@@ -22,3 +22,12 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Untracked credentials, local integration tooling and exported records
+.env
+.env.*
+!.env.example
+!/client/.env.development
+!/client/.env.production
+.erp-test/
+*.archive.gz

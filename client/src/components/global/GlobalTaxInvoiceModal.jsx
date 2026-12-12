@@ -1,3 +1,4 @@
+import { saleAmounts } from '../../utils/saleAmounts';
 import React from 'react';
 import { Printer, X } from 'lucide-react';
 import { formatLKR, numberToWordsLKR } from '../../utils/formatters';
@@ -7,23 +8,7 @@ export function GlobalTaxInvoiceModal({ sale, machine, onClose }) {
   if (!sale) return null;
 
   const m = machine || {};
-  const qty = parseInt(sale.qty) || 1;
-  const unitPrice = parseFloat(sale.unitPrice) || 0;
-  const totalRevenue = qty * unitPrice;
-
-  const rawPaid = sale.paidAmount !== undefined && sale.paidAmount !== null 
-    ? sale.paidAmount 
-    : sale.amountPaid;
-
-  const paidAmount = sale.paymentStatus === 'PAID'
-    ? totalRevenue
-    : sale.paymentStatus === 'PARTIAL'
-    ? (rawPaid !== undefined && rawPaid !== null ? parseFloat(rawPaid) : (totalRevenue * 0.5))
-    : (parseFloat(rawPaid) || 0);
-
-  const dueAmount = sale.dueAmount !== undefined && sale.dueAmount !== null
-    ? parseFloat(sale.dueAmount)
-    : Math.max(0, totalRevenue - paidAmount);
+  const { qty, unitPrice, totalRevenue, paidAmount, receivable: dueAmount } = saleAmounts(sale, m);
 
   const handlePrint = () => {
     window.print();

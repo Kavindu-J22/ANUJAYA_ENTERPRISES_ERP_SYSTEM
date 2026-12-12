@@ -24,6 +24,7 @@ export function Navbar({
   usdRate = 330,
   onUsdRateChange,
   dbStatus,
+  dataStale,
   onExportAudit,
   onTriggerImport,
   onRecalculateStock,
@@ -135,9 +136,9 @@ export function Navbar({
 
             {/* DB Status Badge */}
             <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-carbon-900 border border-carbon-700/80 text-[11px] font-mono text-slate-300">
-              <Database className="w-3.5 h-3.5 text-emerald-400" />
-              <span>{dbStatus?.db?.database || 'Database Sync Active'}</span>
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+              <Database className={`w-3.5 h-3.5 ${dataStale ? 'text-amber-400' : 'text-emerald-400'}`} />
+              <span>{dataStale ? 'Read-only snapshot' : dbStatus?.db?.database || 'MongoDB'}</span>
+              <span className={`w-2 h-2 rounded-full ${dataStale ? 'bg-amber-400' : 'bg-emerald-400'}`}></span>
             </div>
 
             {/* Global USD Rate (Active on Global Path - Fully Editable) */}

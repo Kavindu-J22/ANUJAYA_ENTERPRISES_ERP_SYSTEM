@@ -1,13 +1,56 @@
-// Production Backend URL (Render)
-const PRODUCTION_BACKEND_URL = 'https://anujaya-enterprises-erp-system.onrender.com';
-
-// Resolves backend URL from environment variables with fallback to Render in production
-const RAW_BACKEND_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? '' : PRODUCTION_BACKEND_URL);
-export const BACKEND_URL = RAW_BACKEND_URL ? RAW_BACKEND_URL.replace(/\/+$/, '') : '';
+// Use the same-origin proxy when no backend URL is configured.
+export const BACKEND_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
 export const API_BASE = BACKEND_URL ? `${BACKEND_URL}/api` : '/api';
 
 const TOKEN_STORAGE_KEY = 'consortium_erp_token';
 let unauthorizedHandler = null;
+let unavailableHandler = null;
+let readOnly = true;
+let mutationVersion = 0;
+const pendingMutations = new Map();
+const OPERATION_PREFIX = 'consortium_erp_operation:';
+
+async function storageKey(fingerprint) {
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(fingerprint));
+    const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    return OPERATION_PREFIX + hash;
+  } catch {
+    return null;
+  }
+}
+
+function readOperation(key) {
+  try {
+    return key ? sessionStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveOperation(key, value) {
+  if (!key) return;
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The in-flight request map still protects the current page session.
+  }
+}
+
+export const getMutationVersion = () => mutationVersion;
+export const setReadOnly = value => { readOnly = value; };
+export const setUnavailableHandler = handler => { unavailableHandler = handler; };
+const unavailable = () => ({
+  success: false, status: 503,
+  message: 'The ERP is read-only while data is unavailable.',
+  error: 'The ERP is read-only while data is unavailable.'
+});
+
+function markUnavailable() {
+  setReadOnly(true);
+  unavailableHandler?.();
+}
 
 export function getAuthToken() {
   try {
@@ -41,63 +84,74 @@ export function setUnauthorizedHandler(handler) {
 // Normalises ALL backend responses into { success: bool, data: any, status?: number }
 // so App.jsx can safely do `if (res.success) setState(res.data)`.
 async function req(url, options = {}) {
-  try {
-    const token = getAuthToken();
-    const headers = {
-      ...(options.headers || {})
-    };
-    if (token && !headers.Authorization) {
-      headers.Authorization = `Bearer ${token}`;
-    }
+  const token = getAuthToken();
+  const method = options.method || 'GET';
+  const mutation = method !== 'GET' && !url.includes('/auth/');
+  if (mutation && readOnly) return unavailable();
 
-    const response = await fetch(url, { ...options, headers });
-    let json = null;
+  const headers = { ...(options.headers || {}) };
+  if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
+  const fingerprint = mutation ? JSON.stringify([token, method, url, options.body]) : null;
+  const persistedKey = fingerprint ? await storageKey(fingerprint) : null;
+  if (fingerprint) {
+    if (readOnly || token !== getAuthToken()) return unavailable();
+    const prior = pendingMutations.get(fingerprint);
+    if (prior?.promise) return prior.promise;
+    if (pendingMutations.size >= 100) {
+      const oldest = [...pendingMutations].find(([, value]) => !value.promise);
+      if (oldest) pendingMutations.delete(oldest[0]);
+    }
+    headers['Idempotency-Key'] ||= prior?.key || readOperation(persistedKey) || crypto.randomUUID();
+    saveOperation(persistedKey, headers['Idempotency-Key']);
+    mutationVersion++;
+  }
+
+  const request = (async () => {
     try {
-      json = await response.json();
-    } catch {
-      json = null;
-    }
-
-    if (response.status === 401 && !url.includes('/auth/login')) {
-      if (unauthorizedHandler) {
-        unauthorizedHandler(json || { message: 'Session expired or invalidated. Please log in again.' });
+      const response = await fetch(url, { ...options, headers, cache: 'no-store', signal: AbortSignal.timeout(20000) });
+      const json = await response.json().catch(() => null);
+      if (response.status === 503 && !url.includes('/auth/login')) markUnavailable();
+      if (response.status === 401 && token === getAuthToken() && !url.includes('/auth/login')) {
+        unauthorizedHandler?.(json);
       }
-      return {
-        success: false,
-        status: 401,
-        code: json?.code,
-        message: json?.message || 'Authentication required.',
-        error: json?.error || json?.message || 'Authentication required.'
-      };
+      if (!response.ok || json?.success === false || json == null) {
+        const message = json?.message || json?.error || `Invalid API response (HTTP ${response.status}).`;
+        if (fingerprint && response.status < 500 && response.status !== 408) {
+          pendingMutations.delete(fingerprint);
+          saveOperation(persistedKey, null);
+        }
+        return { success: false, status: response.status, code: json?.code, message, error: message };
+      }
+      if (fingerprint) {
+        pendingMutations.delete(fingerprint);
+        saveOperation(persistedKey, null);
+      }
+      return typeof json.success === 'boolean'
+        ? { ...json, status: response.status }
+        : { success: true, status: response.status, data: json };
+    } catch (err) {
+      markUnavailable();
+      return { success: false, error: err.message, message: err.message };
+    } finally {
+      if (fingerprint) {
+        mutationVersion++;
+        const remaining = pendingMutations.get(fingerprint);
+        if (remaining) remaining.promise = null;
+      }
     }
-
-    if (json && typeof json.success === 'boolean') {
-      return { ...json, status: response.status };
-    }
-    if (!response.ok) {
-      return {
-        success: false,
-        status: response.status,
-        message: json?.message || json?.error || `HTTP ${response.status}`,
-        error: json?.error || json?.message || `HTTP ${response.status}`
-      };
-    }
-    return { success: true, status: response.status, data: json };
-  } catch (err) {
-    return { success: false, error: err.message, message: err.message };
-  }
+  })();
+  if (fingerprint) pendingMutations.set(fingerprint, { key: headers['Idempotency-Key'], promise: request });
+  return request;
 }
 
+const invalidData = { success: false, error: 'Unexpected response from the ERP API.' };
 function ensureArray(res) {
-  if (res.success && !Array.isArray(res.data)) res.data = [];
-  return res;
+  return res.success && !Array.isArray(res.data) ? invalidData : res;
 }
 
-function ensureObject(res, fallback = {}) {
-  if (res.success && (res.data === null || typeof res.data !== 'object' || Array.isArray(res.data))) {
-    res.data = fallback;
-  }
-  return res;
+function ensureObject(res) {
+  return res.success && (res.data === null || typeof res.data !== 'object' || Array.isArray(res.data))
+    ? invalidData : res;
 }
 
 const J = { 'Content-Type': 'application/json' };
@@ -107,6 +161,9 @@ export const api = {
   setAuthToken,
   clearAuthToken,
   setUnauthorizedHandler,
+  setUnavailableHandler,
+  setReadOnly,
+  getMutationVersion,
 
   async getSystemStatus() { return req(`${API_BASE}/system/status`); },
 
@@ -146,12 +203,12 @@ export const api = {
   },
 
   // Global: Machines
+  async getGlobalInventory() { return ensureObject(await req(`${API_BASE}/global/inventory`)); },
   async getGlobalMachines() { return ensureArray(await req(`${API_BASE}/global/machines`)); },
   async getMachineOwnershipRules() { return ensureArray(await req(`${API_BASE}/global/machine-ownership-rules`)); },
   async addGlobalMachine(data) { return req(`${API_BASE}/global/machines`, { method: 'POST', headers: J, body: JSON.stringify(data) }); },
   async updateGlobalMachine(id, data) { return req(`${API_BASE}/global/machines/${id}`, { method: 'PUT', headers: J, body: JSON.stringify(data) }); },
   async deleteGlobalMachine(id) { return req(`${API_BASE}/global/machines/${id}`, { method: 'DELETE' }); },
-  async resetGlobalBaseline() { return ensureArray(await req(`${API_BASE}/global/reset-baseline`, { method: 'POST' })); },
 
   // Global: Clients (Apparel Manufacturers)
   async getGlobalClients() { return ensureArray(await req(`${API_BASE}/global/clients`)); },
@@ -172,11 +229,16 @@ export const api = {
   async deleteGlobalDisbursement(id) { return req(`${API_BASE}/global/disbursements/${id}`, { method: 'DELETE' }); },
 
   // Global: Config
-  async getGlobalConfig() { return ensureObject(await req(`${API_BASE}/global/config`), { usdRate: 330, openingCapitalReserve: 15000000 }); },
+  async getGlobalConfig() { return ensureObject(await req(`${API_BASE}/global/config`)); },
   async updateGlobalConfig(data) { return req(`${API_BASE}/global/config`, { method: 'PUT', headers: J, body: JSON.stringify(data) }); },
 
   // Global: China Import & Settlements
   async getChinaShipments() { return ensureArray(await req(`${API_BASE}/global/china-shipments`)); },
+  async verifyChinaItemSku(id, itemId, data) {
+    return req(`${API_BASE}/global/china-shipments/${encodeURIComponent(id)}/items/${encodeURIComponent(itemId)}/warehouse-sku`,
+      { method: 'PUT', headers: J, body: JSON.stringify(data) });
+  },
+
   async getChinaShipment(id) { return req(`${API_BASE}/global/china-shipments/${id}`); },
   async addChinaShipment(data) { return req(`${API_BASE}/global/china-shipments`, { method: 'POST', headers: J, body: JSON.stringify(data) }); },
   async updateChinaShipment(id, data) { return req(`${API_BASE}/global/china-shipments/${id}`, { method: 'PUT', headers: J, body: JSON.stringify(data) }); },
@@ -229,17 +291,13 @@ export const api = {
 
   // Local: Config
   async getLocalConfig() {
-    return ensureObject(await req(`${API_BASE}/local/config`), {
-      activeMonth: '2026-03', allMonths: ['2026-01', '2026-02', '2026-03'],
-    });
+    return ensureObject(await req(`${API_BASE}/local/config`));
   },
   async updateLocalConfig(data) { return req(`${API_BASE}/local/config`, { method: 'PUT', headers: J, body: JSON.stringify(data) }); },
 
   // Alerts
   async getAlertsOverview() {
-    return ensureObject(await req(`${API_BASE}/alerts/overview`), {
-      activeAlerts: [], counts: { total: 0, sevenDays: 0, threeDays: 0, dueToday: 0, overdue: 0 },
-    });
+    return ensureObject(await req(`${API_BASE}/alerts/overview`));
   },
   async sendCustomerAlert(customerId) { return req(`${API_BASE}/alerts/send/${customerId}`, { method: 'POST' }); },
   async sendBatchAlerts() { return req(`${API_BASE}/alerts/send-batch`, { method: 'POST' }); },

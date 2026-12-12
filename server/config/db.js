@@ -1,56 +1,71 @@
 const mongoose = require('mongoose');
-const path = require('path');
-const fs = require('fs');
 
-const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://anujayaenterprisesinfo_db_user:V3JXIWDlcso4XSaj@cluster0.fyk3t9l.mongodb.net/anujaya_consortium_erp?retryWrites=true&w=majority";
+mongoose.set('bufferCommands', false);
+mongoose.set('autoIndex', false);
+mongoose.set('autoCreate', false);
 
-let isMongoConnected = false;
-let mongoConnectionError = null;
+const unavailableMessage = 'The authoritative database is unavailable. Please try again shortly.';
+let retryTimer;
+let connecting;
 
-async function connectDB() {
-  console.log("Initializing database connection...");
-  try {
-    // Attempt Mongoose connection with 8 second timeout
-    await mongoose.connect(MONGO_URI, {
-      serverSelectionTimeoutMS: 8000,
-      tls: true
-    });
-    isMongoConnected = true;
-    mongoConnectionError = null;
-    console.log(">>> MongoDB Atlas Connected Successfully! [Cluster0 - anujaya_consortium_erp]");
-  } catch (err) {
-    isMongoConnected = false;
-    mongoConnectionError = err.message;
-    console.warn(">>> MongoDB Atlas connection notice:", err.message);
-    console.warn(">>> System is utilizing high-performance persistent storage engine fallback.");
-    console.warn(">>> To connect MongoDB Atlas directly, ensure 0.0.0.0/0 is added in Atlas Network Access.");
+function isMongoConnected() {
+  return mongoose.connection.readyState === 1;
+}
+
+function databaseUnavailable() {
+  return Object.assign(new Error(unavailableMessage), { status: 503 });
+}
+
+function isDatabaseError(error) {
+  return !isMongoConnected() || error.status === 503 ||
+    ['MongoNetworkError', 'MongoNetworkTimeoutError', 'MongoServerSelectionError',
+      'MongooseServerSelectionError', 'MongoNotConnectedError', 'MongoTopologyClosedError',
+      'MongoWriteConcernError', 'MongoOperationTimeoutError', 'MongoPoolClearedError', 'MongoExpiredSessionError'].includes(error.name) ||
+    [20, 64, 91, 10107, 11600, 11602, 13435].includes(error.code) ||
+    error.hasErrorLabel?.('UnknownTransactionCommitResult');
+}
+
+async function connectDB({ retry = false } = {}) {
+  if (isMongoConnected()) return true;
+  const uri = process.env.MONGO_URI?.trim();
+  if (!uri) {
+    console.warn('[Database] MONGO_URI is required.');
+    return false;
   }
-
-  mongoose.connection.on('connected', () => {
-    isMongoConnected = true;
-    mongoConnectionError = null;
-    console.log("MongoDB Atlas: Connection established.");
-  });
-
-  mongoose.connection.on('error', (err) => {
-    isMongoConnected = false;
-    mongoConnectionError = err.message;
-    console.error("MongoDB Atlas runtime error:", err.message);
-  });
-
-  mongoose.connection.on('disconnected', () => {
-    isMongoConnected = false;
-    console.warn("MongoDB Atlas: Disconnected.");
-  });
+  if (!connecting) {
+    connecting = mongoose.connect(uri, {
+      serverSelectionTimeoutMS: 5000,
+      writeConcern: { w: 'majority' }
+    }).then(() => true).catch(() => {
+      console.warn('[Database] Unable to establish MongoDB connection.');
+      if (retry) {
+        retryTimer = setTimeout(() => connectDB({ retry }), 5000);
+        retryTimer.unref();
+      }
+      return false;
+    }).finally(() => { connecting = undefined; });
+  }
+  return connecting;
 }
 
-function getDbStatus() {
-  return {
-    connected: isMongoConnected,
-    database: isMongoConnected ? 'MongoDB Atlas (Cluster0)' : 'Persistent Dual-Engine (Sync-Ready)',
-    error: mongoConnectionError,
-    uri: MONGO_URI.replace(/:([^:@]+)@/, ':****@') // mask password for security
-  };
+mongoose.connection.on('connected', () => {
+  clearTimeout(retryTimer);
+  console.info('[Database] MongoDB connected.');
+});
+mongoose.connection.on('disconnected', () => console.warn('[Database] MongoDB disconnected.'));
+mongoose.connection.on('error', () => console.warn('[Database] MongoDB connection error.'));
+
+async function getDbStatus() {
+  let connected = isMongoConnected();
+  if (connected) {
+    try {
+      const hello = await mongoose.connection.db.admin().command({ hello: 1 }, { timeoutMS: 2500 });
+      connected = hello.isWritablePrimary === true && Boolean(hello.setName || hello.msg === 'isdbgrid');
+    } catch {
+      connected = false;
+    }
+  }
+  return { connected, database: 'MongoDB' };
 }
 
-module.exports = { connectDB, getDbStatus, isMongoConnected: () => isMongoConnected };
+module.exports = { connectDB, getDbStatus, isMongoConnected, databaseUnavailable, isDatabaseError };

@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { saleAmounts } from './utils/saleAmounts';
+import { globalStockRows } from './utils/inventory';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { 
   Globe, 
   Warehouse, 
@@ -99,6 +101,9 @@ export default function App() {
   const [toasts, setToasts] = useState([]);
   const [dbStatus, setDbStatus] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [dataStale, setDataStale] = useState(true);
+  const [hasSnapshot, setHasSnapshot] = useState(false);
+  const fetchSequence = useRef(0);
 
   // Toast Helper
   const addToast = useCallback((message, type = 'info') => {
@@ -127,6 +132,7 @@ export default function App() {
   const [localPayments, setLocalPayments] = useState([]);
   const [localPartners, setLocalPartners] = useState([]);
   const [localExpenses, setLocalExpenses] = useState([]);
+  const [viewedLocalMonth, setViewedLocalMonth] = useState(null);
   const [localConfig, setLocalConfig] = useState({
     activeMonth: '2026-03',
     allMonths: ['2026-01', '2026-02', '2026-03'],
@@ -205,27 +211,34 @@ export default function App() {
 
   // Role-aware Data Fetch (only fetches authorized endpoints after authentication)
   const fetchAllData = useCallback(async () => {
+    const sequence = ++fetchSequence.current;
+    const token = api.getAuthToken();
+    const mutationVersion = api.getMutationVersion();
+    const isCurrent = () => sequence === fetchSequence.current && token === api.getAuthToken() &&
+      mutationVersion === api.getMutationVersion();
+    const requireSnapshot = (...responses) => {
+      if (!responses.every(response => response?.success)) throw new Error('Some ERP records could not be refreshed.');
+    };
     try {
       setLoading(true);
       const statusRes = await api.getSystemStatus();
-      if (statusRes.success) setDbStatus(statusRes);
+      if (!isCurrent()) return;
+      if (statusRes.success) setDbStatus(statusRes.data);
+      if (!statusRes.success || !statusRes.data?.db?.connected) throw new Error('Database is unavailable.');
 
-      const token = api.getAuthToken();
       if (!currentUser || !token) {
         return;
       }
 
       const sessionRes = await api.verifySession();
-      if (!sessionRes.success || !sessionRes.user) {
-        return;
-      }
+      if (!isCurrent()) return;
+      if (!sessionRes.success || !sessionRes.user) throw new Error('Session verification unavailable.');
       const verifiedRole = sessionRes.user.role;
 
       if (verifiedRole === 'ADMIN') {
         const [
-          gMachinesRes,
+          inventory,
           gOwnershipRes,
-          gSalesRes,
           gDisburseRes,
           gConfigRes,
           gClientsRes,
@@ -238,9 +251,8 @@ export default function App() {
           alertsRes,
           logsRes
         ] = await Promise.all([
-          api.getGlobalMachines(),
+          api.getGlobalInventory(),
           api.getMachineOwnershipRules(),
-          api.getGlobalSales(),
           api.getGlobalDisbursements(),
           api.getGlobalConfig(),
           api.getGlobalClients(),
@@ -254,9 +266,15 @@ export default function App() {
           api.getAlertLogs()
         ]);
 
-        if (gMachinesRes.success) setGlobalMachines(gMachinesRes.data);
+        if (!isCurrent()) return;
+        requireSnapshot(inventory, gOwnershipRes, gDisburseRes, gConfigRes, gClientsRes,
+          lMachinesRes, lCustRes, lPayRes, lPartRes, lExpRes, lConfigRes, alertsRes, logsRes);
+        if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
+          throw new Error('Invalid inventory snapshot.');
+        }
+        setGlobalMachines(inventory.data.machines);
         if (gOwnershipRes && gOwnershipRes.success) setMachineOwnershipRules(gOwnershipRes.data);
-        if (gSalesRes.success) setGlobalSales(gSalesRes.data);
+        setGlobalSales(inventory.data.sales);
         if (gDisburseRes.success) setGlobalDisbursements(gDisburseRes.data);
         if (gConfigRes.success) setGlobalConfig(gConfigRes.data);
         if (gClientsRes && gClientsRes.success) setGlobalClients(gClientsRes.data);
@@ -278,38 +296,60 @@ export default function App() {
       } else {
         // PARTNER role: strictly fetch only authorized Global Enterprises endpoints
         const [
-          gMachinesRes,
+          inventory,
           gOwnershipRes,
-          gSalesRes,
           gDisburseRes,
           gConfigRes,
           gClientsRes
         ] = await Promise.all([
-          api.getGlobalMachines(),
+          api.getGlobalInventory(),
           api.getMachineOwnershipRules(),
-          api.getGlobalSales(),
           api.getGlobalDisbursements(),
           api.getGlobalConfig(),
           api.getGlobalClients()
         ]);
 
-        if (gMachinesRes.success) setGlobalMachines(gMachinesRes.data);
+        if (!isCurrent()) return;
+        requireSnapshot(inventory, gOwnershipRes, gDisburseRes, gConfigRes, gClientsRes);
+        if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
+          throw new Error('Invalid inventory snapshot.');
+        }
+        setGlobalMachines(inventory.data.machines);
         if (gOwnershipRes && gOwnershipRes.success) setMachineOwnershipRules(gOwnershipRes.data);
-        if (gSalesRes.success) setGlobalSales(gSalesRes.data);
+        setGlobalSales(inventory.data.sales);
         if (gDisburseRes.success) setGlobalDisbursements(gDisburseRes.data);
         if (gConfigRes.success) setGlobalConfig(gConfigRes.data);
         if (gClientsRes && gClientsRes.success) setGlobalClients(gClientsRes.data);
       }
-    } catch (err) {
-      console.error("Data fetch error:", err);
-      addToast("Failed to connect to backend server.", "error");
+      if (isCurrent()) {
+        api.setReadOnly(false);
+        setHasSnapshot(true);
+        setDataStale(false);
+      }
+    } catch {
+      if (isCurrent()) {
+        api.setReadOnly(true);
+        setDataStale(true);
+      }
     } finally {
-      setLoading(false);
+      if (sequence === fetchSequence.current) setLoading(false);
     }
-  }, [addToast, currentUser]);
+  }, [currentUser]);
 
   useEffect(() => {
+    api.setReadOnly(true);
+    setHasSnapshot(false);
+    setDataStale(true);
+    api.setUnavailableHandler(() => setDataStale(true));
     fetchAllData();
+    const timer = setInterval(fetchAllData, 20000);
+    window.addEventListener('online', fetchAllData);
+    return () => {
+      fetchSequence.current++;
+      api.setUnavailableHandler(null);
+      clearInterval(timer);
+      window.removeEventListener('online', fetchAllData);
+    };
   }, [fetchAllData]);
 
   // Global 401 unauthorized / invalidated session handler
@@ -484,20 +524,11 @@ export default function App() {
 
     validSales.forEach(s => {
       const machine = (globalMachines || []).find(m => m.id === s.machineId) || {};
-      let unitCost = s.frozenUnitCost;
-      if (unitCost === undefined || unitCost === null) {
-        const baseCost = (parseFloat(machine.usdPrice) || 0) * (s.frozenExchangeRate || usdRate);
-        unitCost = baseCost + (parseFloat(machine.taxLKR) || 0);
-      }
-      const qty = parseInt(s.qty) || 1;
-      const unitPrice = parseFloat(s.unitPrice) || 0;
-      const rev = qty * unitPrice;
-      const cost = qty * unitCost;
-      const saleNetProfit = rev - cost;
-
+      const { qty, totalRevenue: rev, totalCost: cost, netProfit: saleNetProfit, paidAmount: paid, receivable: due } =
+        saleAmounts(s, machine, usdRate);
       totalRevenue += rev;
       totalCost += cost;
-      totalTaxes += qty * (parseFloat(machine.taxLKR) || 0);
+      totalTaxes += qty * Number(machine.taxLKR ?? 0);
       totalUnitsSold += qty;
 
       // Profit sharing allocation per transaction (supports item-linked ownership ratios or legacy split)
@@ -527,10 +558,7 @@ export default function App() {
         profitShared5050 += saleNetProfit;
       }
 
-      const rawPaid = s.paidAmount !== undefined && s.paidAmount !== null ? s.paidAmount : s.amountPaid;
-      const paid = s.paymentStatus === 'PAID' ? rev : (parseFloat(rawPaid) || 0);
       totalPaidRevenue += paid;
-      const due = Math.max(0, rev - paid);
       pendingReceivables += due;
       if (s.paymentStatus !== 'PAID' || due > 0) {
         pendingInvoices += 1;
@@ -564,18 +592,11 @@ export default function App() {
     let totalFleetCapacity = 0;
     let totalAvailableUnits = 0;
 
-    (globalMachines || []).forEach(m => {
-      const cost = ((parseFloat(m.usdPrice) || 0) * usdRate) + (parseFloat(m.taxLKR) || 0);
-      const initialCapacity = parseInt(m.initialStock !== undefined ? m.initialStock : m.stock) || 0;
-      totalFleetCapacity += initialCapacity;
-
-      const soldForThisMachine = validSales
-        .filter(s => s.machineId === m.id)
-        .reduce((sum, s) => sum + (parseInt(s.qty) || 1), 0);
-
-      const available = Math.max(0, initialCapacity - soldForThisMachine);
-      totalAvailableUnits += available;
-      remainingStockValuation += available * cost;
+    globalStockRows(globalMachines, globalSales).forEach(machine => {
+      const cost = (Number(machine.usdPrice ?? 0) * usdRate) + Number(machine.taxLKR ?? 0);
+      totalFleetCapacity += machine.grossStock;
+      totalAvailableUnits += machine.availableStock;
+      remainingStockValuation += machine.availableStock * cost;
     });
 
     const inventoryValuation = remainingStockValuation;
@@ -623,30 +644,17 @@ export default function App() {
   }, [globalSales, globalMachines, globalConfig, globalDisbursements]);
 
   const globalBrandBreakdown = useMemo(() => {
-    const brandTotals = {};
-    const brandSold = {};
-
-    (globalMachines || []).forEach(m => {
-      const b = (m.brand || 'Other').toUpperCase();
-      const initial = parseInt(m.initialStock !== undefined ? m.initialStock : m.stock) || 0;
-      brandTotals[b] = (brandTotals[b] || 0) + initial;
-    });
-
-    // Count units sold (non-cancelled) per brand to compute available
-    (globalSales || []).filter(s => !s.cancelled).forEach(s => {
-      const machine = (globalMachines || []).find(m => m.id === s.machineId);
-      if (machine) {
-        const b = (machine.brand || 'Other').toUpperCase();
-        brandSold[b] = (brandSold[b] || 0) + (parseInt(s.qty) || 1);
-      }
-    });
-
-    return Object.entries(brandTotals).map(([brand, total]) => {
-      const sold = brandSold[brand] || 0;
-      const available = Math.max(0, total - sold);
-      const pct = Math.round((available / Math.max(total, 1)) * 100);
-      return { brand, total, available, pct };
-    }).sort((a, b) => b.total - a.total);
+    const brands = new Map();
+    for (const machine of globalStockRows(globalMachines, globalSales)) {
+      const brand = (machine.brand || 'Other').toUpperCase();
+      const row = brands.get(brand) || { brand, total: 0, available: 0 };
+      row.total += machine.grossStock;
+      row.available += machine.availableStock;
+      brands.set(brand, row);
+    }
+    return [...brands.values()].map(row => ({
+      ...row, pct: Math.round(row.available / Math.max(row.total, 1) * 100)
+    })).sort((a, b) => b.total - a.total);
   }, [globalMachines, globalSales]);
 
   const enrichedRecentSales = useMemo(() => {
@@ -668,7 +676,7 @@ export default function App() {
 
   // ================= LOCAL METRICS CALCULATIONS =================
   const localMetrics = useMemo(() => {
-    const activeMonth = localConfig.activeMonth || '2026-03';
+    const activeMonth = viewedLocalMonth || localConfig.activeMonth || '2026-03';
     const allMonths = localConfig.allMonths || ['2026-01', '2026-02', '2026-03'];
     const activeYM = getYearMonth(activeMonth);
     const mIdx = allMonths.indexOf(activeMonth);
@@ -707,7 +715,10 @@ export default function App() {
       .reduce((s, p) => s + (Number(p.amount) || 0), 0);
 
     const totalReceivables = Math.max(0, totalMonthlyIncome + totalArrears - totalPaid);
-    const totalExpenses = (localExpenses || []).reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const totalExpenses = (localExpenses || []).filter(expense => {
+      const date = expense.date || expense.createdAt?.slice(0, 10);
+      return date?.slice(0, 7) === `${activeYM.year}-${String(activeYM.month + 1).padStart(2, '0')}`;
+    }).reduce((sum, expense) => sum + Number(expense.amount ?? 0), 0);
     const netProfit = totalPaid - totalExpenses;
 
     const totalPartnerPayables = (localPartners || []).reduce((s, p) => {
@@ -732,7 +743,7 @@ export default function App() {
       totalPartnerPayables,
       collectionRate
     };
-  }, [localCustomers, localPayments, localExpenses, localPartners, localConfig]);
+  }, [viewedLocalMonth, localCustomers, localPayments, localExpenses, localPartners, localConfig]);
 
   // ================= ACTION HANDLERS =================
   // Global: Change USD Rate
@@ -749,24 +760,16 @@ export default function App() {
   };
 
   // Global: Reset Baseline
-  const handleResetGlobalBaseline = async () => {
-    if (!window.confirm("Restore factory 26 baseline machinery models from warehouse seeds?")) return;
-    try {
-      const res = await api.resetGlobalBaseline();
-      if (res.success) {
-        setGlobalMachines(res.data);
-        addToast("Baseline machinery warehouse restored (26 models)!", "success");
-      }
-    } catch {
-      addToast("Failed to reset baseline", "error");
-    }
-  };
-
   // Global: Add/Edit Machine
   const handleSaveGlobalMachine = async (machineData) => {
     try {
       if (selectedGlobalMachine && selectedGlobalMachine.id) {
-        const res = await api.updateGlobalMachine(selectedGlobalMachine.id, machineData);
+        const res = await api.updateGlobalMachine(selectedGlobalMachine.id, {
+          ...machineData,
+          updatedAt: selectedGlobalMachine.updatedAt,
+          initialStock: machineData.initialStock === (selectedGlobalMachine.initialStock ?? selectedGlobalMachine.stock ?? 0)
+            ? undefined : machineData.initialStock
+        });
         if (res.success) {
           setGlobalMachines(prev => prev.map(m => m.id === selectedGlobalMachine.id ? res.data : m));
           addToast(`Machinery SKU ${res.data.id || selectedGlobalMachine.id} specs updated!`, "success");
@@ -816,9 +819,10 @@ export default function App() {
   const handleSaveGlobalSale = async (saleData) => {
     try {
       if (selectedGlobalSale && selectedGlobalSale.id) {
-        const res = await api.updateGlobalSale(selectedGlobalSale.id, saleData);
+        const res = await api.updateGlobalSale(selectedGlobalSale.id, { ...saleData, __v: selectedGlobalSale.__v ?? 0 });
         if (res.success) {
           setGlobalSales(prev => prev.map(s => s.id === selectedGlobalSale.id ? res.data : s));
+          fetchAllData();
           addToast("Sale invoice updated successfully!", "success");
           setIsGlobalSaleModalOpen(false);
           setSelectedGlobalSale(null);
@@ -828,16 +832,8 @@ export default function App() {
       } else {
         const res = await api.addGlobalSale(saleData);
         if (res.success) {
-          setGlobalSales(prev => [res.data, ...prev]);
-          // Decrement stock in machines
-          setGlobalMachines(prev => prev.map(m => {
-            if (m.id === saleData.machineId) {
-              const currentStock = parseInt(m.initialStock !== undefined ? m.initialStock : m.stock) || 0;
-              const newStock = Math.max(0, currentStock - (parseInt(saleData.qty) || 1));
-              return { ...m, stock: newStock, initialStock: newStock };
-            }
-            return m;
-          }));
+          setGlobalSales(prev => [res.data, ...prev.filter(sale => sale.id !== res.data.id)]);
+          fetchAllData();
           addToast(`Sale recorded! Invoice #${res.data.id || res.data.invoiceNo} generated.`, "success");
 
           // Preview generated Official Tax Invoice
@@ -858,7 +854,8 @@ export default function App() {
     try {
       const res = await api.updateGlobalSale(id, { cancelled: true });
       if (res.success) {
-        setGlobalSales(prev => prev.map(s => s.id === id ? { ...s, cancelled: true } : s));
+        setGlobalSales(prev => prev.map(s => s.id === id ? res.data : s));
+        fetchAllData();
         addToast(`Sale #${id} cancelled and inventory restored to warehouse!`, "info");
       } else {
         addToast(res.error || "Failed to cancel sale", "error");
@@ -872,7 +869,8 @@ export default function App() {
     try {
       const res = await api.updateGlobalSale(id, { cancelled: false });
       if (res.success) {
-        setGlobalSales(prev => prev.map(s => s.id === id ? { ...s, cancelled: false } : s));
+        setGlobalSales(prev => prev.map(s => s.id === id ? res.data : s));
+        fetchAllData();
         addToast(`Sale #${id} restored to active sales ledger!`, "success");
       } else {
         addToast(res.error || "Failed to restore sale", "error");
@@ -899,11 +897,9 @@ export default function App() {
   // Global: Settle / Mark Sale as Fully Paid
   const handleMarkGlobalSaleFullyPaid = async (sale) => {
     try {
-      const qty = parseInt(sale.qty) || 1;
-      const unitPrice = parseFloat(sale.unitPrice) || 0;
-      const totalRevenue = qty * unitPrice;
+      const { totalRevenue } = saleAmounts(sale);
       const updatedData = {
-        ...sale,
+        __v: sale.__v ?? 0,
         paymentStatus: 'PAID',
         paidAmount: totalRevenue
       };
@@ -1007,32 +1003,19 @@ export default function App() {
   // ================= LOCAL ACTION HANDLERS =================
   // Local: Month Switch & Creation
   const handleSwitchLocalMonth = (newMonth) => {
-    setLocalConfig(prev => ({ ...prev, activeMonth: newMonth }));
-    api.updateLocalConfig({ activeMonth: newMonth });
-    addToast(`Switched active billing cycle to ${newMonth}`, "info");
+    setViewedLocalMonth(newMonth);
   };
 
   const handleCreateNewLocalMonth = async () => {
-    const current = localConfig.activeMonth || '2026-03';
-    const [y, m] = current.split('-').map(Number);
-    const nextDate = new Date(y, m, 1);
-    const nextStr = `${nextDate.getFullYear()}-${String(nextDate.getMonth() + 1).padStart(2, '0')}`;
-    
-    if (localConfig.allMonths.includes(nextStr)) {
-      handleSwitchLocalMonth(nextStr);
-      return;
-    }
-
-    const updatedMonths = [...localConfig.allMonths, nextStr];
-    try {
-      const res = await api.updateLocalConfig({ activeMonth: nextStr, allMonths: updatedMonths });
-      if (res.success) {
-        setLocalConfig(prev => ({ ...prev, activeMonth: nextStr, allMonths: updatedMonths }));
-        addToast(`Created and transitioned to billing cycle: ${nextStr}`, "success");
-      }
-    } catch {
-      addToast("Failed to initialize new billing cycle", "error");
-    }
+    const { year, month } = getYearMonth(localConfig.activeMonth);
+    const next = new Date(Date.UTC(year, month + 1, 1));
+    if (!Number.isFinite(next.getTime())) return addToast('Select a valid active billing month.', 'error');
+    const nextMonth = next.toISOString().slice(0, 7);
+    const res = await api.updateLocalConfig({ activeMonth: nextMonth, allMonths: [nextMonth] });
+    if (!res.success) return addToast(res.error || 'Failed to initialize the billing cycle.', 'error');
+    setLocalConfig(prev => ({ ...prev, activeMonth: res.data.activeMonth, allMonths: res.data.allMonths }));
+    setViewedLocalMonth(null);
+    addToast(`Created and selected billing cycle ${nextMonth}`, 'success');
   };
 
   // Local: Alerts & Emails
@@ -1073,9 +1056,10 @@ export default function App() {
   const handleSaveLocalYardMachine = async (machineData) => {
     try {
       if (selectedLocalYardMachine) {
-        const res = await api.updateLocalMachine(selectedLocalYardMachine.id, machineData);
+        const res = await api.updateLocalMachine(selectedLocalYardMachine.id, { ...machineData, __v: selectedLocalYardMachine.__v ?? 0 });
         if (res.success) {
           setLocalMachines(prev => prev.map(m => m.id === selectedLocalYardMachine.id ? res.data : m));
+          fetchAllData();
           addToast("Yard machinery unit updated successfully!", "success");
           setIsLocalYardMachineModalOpen(false);
           setSelectedLocalYardMachine(null);
@@ -1086,6 +1070,7 @@ export default function App() {
         const res = await api.addLocalMachine(machineData);
         if (res.success) {
           setLocalMachines(prev => [res.data, ...prev]);
+          fetchAllData();
           addToast("New machine registered into Kosgama Yard Fleet!", "success");
           setIsLocalYardMachineModalOpen(false);
           setSelectedLocalYardMachine(null);
@@ -1103,6 +1088,7 @@ export default function App() {
       const res = await api.deleteLocalMachine(id);
       if (res.success) {
         setLocalMachines(prev => prev.filter(m => m.id !== id));
+        fetchAllData();
         addToast("Machine removed from yard fleet.", "info");
       } else {
         addToast(res.error || "Failed to delete machine", "error");
@@ -1116,7 +1102,7 @@ export default function App() {
   const handleSaveLocalCustomer = async (custData) => {
     try {
       if (localCustomerModalMode === 'EDIT' && selectedLocalCustomer) {
-        const res = await api.updateLocalCustomer(selectedLocalCustomer.id, custData);
+        const res = await api.updateLocalCustomer(selectedLocalCustomer.id, { ...custData, rentals: undefined, __v: selectedLocalCustomer.__v ?? 0 });
         if (res.success) {
           setLocalCustomers(prev => prev.map(c => c.id === selectedLocalCustomer.id ? res.data : c));
           addToast("Client account & machinery allocations updated!", "success");
@@ -1145,7 +1131,7 @@ export default function App() {
 
   const handleToggleArchiveLocalCustomer = async (cust) => {
     try {
-      const updated = { ...cust, isArchived: !cust.isArchived };
+      const updated = { isArchived: !cust.isArchived, __v: cust.__v ?? 0 };
       const res = await api.updateLocalCustomer(cust.id, updated);
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === cust.id ? res.data : c));
@@ -1173,13 +1159,16 @@ export default function App() {
       const customer = localCustomers.find(c => c.id === customerId);
       if (!customer) return;
       const updatedRentals = [...(customer.rentals || []), newRental];
-      const res = await api.updateLocalCustomer(customerId, { rentals: updatedRentals });
+      const res = await api.updateLocalCustomer(customerId, { rentals: updatedRentals, __v: customer.__v ?? 0 });
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
+        fetchAllData();
         addToast(`Assigned ${newRental.model} (${newRental.serialNumber}) to ${customer.name}!`, "success");
         // refresh alerts
         api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
+        return true;
       }
+      addToast(res.error || 'Failed to assign machine to client', 'error');
     } catch {
       addToast("Failed to assign machine to client", "error");
     }
@@ -1192,9 +1181,10 @@ export default function App() {
       const updatedRentals = (customer.rentals || []).map(r =>
         r.machineId === updatedRental.machineId ? updatedRental : r
       );
-      const res = await api.updateLocalCustomer(customerId, { rentals: updatedRentals });
+      const res = await api.updateLocalCustomer(customerId, { rentals: updatedRentals, __v: customer.__v ?? 0 });
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
+        fetchAllData();
         addToast(`Fleet item ${updatedRental.model || ''} updated!`, "success");
         api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
       }
@@ -1209,9 +1199,10 @@ export default function App() {
       if (!customer) return;
       const deletedItem = (customer.rentals || []).find(r => r.machineId === machineId);
       const updatedRentals = (customer.rentals || []).filter(r => r.machineId !== machineId);
-      const res = await api.updateLocalCustomer(customerId, { rentals: updatedRentals });
+      const res = await api.updateLocalCustomer(customerId, { rentals: updatedRentals, __v: customer.__v ?? 0 });
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
+        fetchAllData();
         addToast(`Machinery ${deletedItem?.model || ''} removed from fleet & restocked to Central Yard!`, "info");
         api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
       }
@@ -1224,7 +1215,7 @@ export default function App() {
   const handleSaveLocalPayment = async (payData) => {
     try {
       if (localPaymentModalMode === 'EDIT' && selectedLocalPayment) {
-        const res = await api.updateLocalPayment(selectedLocalPayment.id, payData);
+        const res = await api.updateLocalPayment(selectedLocalPayment.id, { ...payData, __v: selectedLocalPayment.__v ?? 0 });
         if (res.success) {
           setLocalPayments(prev => prev.map(p => p.id === selectedLocalPayment.id ? res.data : p));
           addToast("Payment record updated!", "success");
@@ -1277,20 +1268,35 @@ export default function App() {
         return;
       }
 
-      const mId = returnData.machineId || returnData.selectedMachineId;
+      let mId = returnData.machineId || returnData.selectedMachineId;
+      if (mId === 'CUSTOM') {
+        const model = (returnData.model || '').trim().toLowerCase();
+        const serial = (returnData.serialNumber || '').trim().toLowerCase();
+        const matches = (customer.rentals || []).filter(item => serial && item.status === 'Active' &&
+          item.model?.trim().toLowerCase() === model && item.serialNumber?.trim().toLowerCase() === serial);
+        if (matches.length === 1) mId = matches[0].machineId;
+      }
+      if (!customer.rentals?.some(rental => rental.machineId === mId)) {
+        addToast('Select an existing rental before recording a return.', 'error');
+        return;
+      }
       const updatedRentals = (customer.rentals || []).map(r => {
-        if (r.machineId === mId || (mId === 'CUSTOM' && r.model === returnData.model)) {
+        if (r.machineId === mId) {
           return {
             ...r,
             status: 'Returned',
             returnDate: returnData.returnDate,
-            returnDetails: returnData
+            returnDetails: {
+              slipNo: returnData.slipNo, returnDate: returnData.returnDate,
+              condition: returnData.condition, remarks: returnData.remarks,
+              inspector: returnData.inspector, deductAmount: returnData.deductAmount
+            }
           };
         }
         return r;
       });
 
-      const res = await api.updateLocalCustomer(customer.id, { rentals: updatedRentals });
+      const res = await api.updateLocalCustomer(customer.id, { rentals: updatedRentals, __v: customer.__v ?? 0 });
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === customer.id ? res.data : c));
         setIsLocalReturnModalOpen(false);
@@ -1309,6 +1315,7 @@ export default function App() {
           meta: returnData
         });
 
+        fetchAllData();
         addToast("Machine returned to Kosgama Central Yard. Return Note generated!", "success");
       }
     } catch {
@@ -1333,9 +1340,10 @@ export default function App() {
         return r;
       });
 
-      const res = await api.updateLocalCustomer(customer.id, { rentals: updatedRentals });
+      const res = await api.updateLocalCustomer(customer.id, { rentals: updatedRentals, __v: customer.__v ?? 0 });
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === customer.id ? res.data : c));
+        fetchAllData();
         addToast("Return rolled back! Machine is now Active on hire.", "info");
       }
     } catch {
@@ -1402,7 +1410,7 @@ export default function App() {
         ...(partner.purchases || []),
         { id: 'pur_' + Date.now(), ...purchaseData }
       ];
-      const res = await api.updateLocalPartner(partnerId, { purchases: updatedPurchases });
+      const res = await api.updateLocalPartner(partnerId, { purchases: updatedPurchases, __v: partner.__v ?? 0 });
       if (res.success) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         setIsLocalPurchaseModalOpen(false);
@@ -1421,7 +1429,7 @@ export default function App() {
         ...(partner.returns || []),
         { id: 'ret_' + Date.now(), ...returnData }
       ];
-      const res = await api.updateLocalPartner(partnerId, { returns: updatedReturns });
+      const res = await api.updateLocalPartner(partnerId, { returns: updatedReturns, __v: partner.__v ?? 0 });
       if (res.success) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         setIsLocalPartnerReturnModalOpen(false);
@@ -1440,7 +1448,7 @@ export default function App() {
         ...(partner.payments || []),
         { id: 'pay_' + Date.now(), ...paymentData }
       ];
-      const res = await api.updateLocalPartner(partnerId, { payments: updatedPayments });
+      const res = await api.updateLocalPartner(partnerId, { payments: updatedPayments, __v: partner.__v ?? 0 });
       if (res.success) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         setIsLocalPartnerPaymentModalOpen(false);
@@ -1456,7 +1464,7 @@ export default function App() {
       const partner = localPartners.find(p => p.id === partnerId);
       if (!partner) return;
       const updatedPurchases = (partner.purchases || []).filter(p => p.id !== purId);
-      const res = await api.updateLocalPartner(partnerId, { purchases: updatedPurchases });
+      const res = await api.updateLocalPartner(partnerId, { purchases: updatedPurchases, __v: partner.__v ?? 0 });
       if (res.success) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         addToast("Purchase removed.", "info");
@@ -1471,7 +1479,7 @@ export default function App() {
       const partner = localPartners.find(p => p.id === partnerId);
       if (!partner) return;
       const updatedReturns = (partner.returns || []).filter(r => r.id !== retId);
-      const res = await api.updateLocalPartner(partnerId, { returns: updatedReturns });
+      const res = await api.updateLocalPartner(partnerId, { returns: updatedReturns, __v: partner.__v ?? 0 });
       if (res.success) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         addToast("Return removed.", "info");
@@ -1485,7 +1493,7 @@ export default function App() {
   const handleSaveLocalExpense = async (expData) => {
     try {
       if (selectedLocalExpense) {
-        const res = await api.updateLocalExpense(selectedLocalExpense.id, expData);
+        const res = await api.updateLocalExpense(selectedLocalExpense.id, { ...expData, __v: selectedLocalExpense.__v ?? 0 });
         if (res.success) {
           setLocalExpenses(prev => prev.map(e => e.id === selectedLocalExpense.id ? res.data : e));
           addToast("Expense record updated!", "success");
@@ -1574,6 +1582,7 @@ export default function App() {
         usdRate={globalConfig.usdRate || 330}
         onUsdRateChange={handleUsdRateChange}
         dbStatus={dbStatus}
+        dataStale={dataStale}
         onExportAudit={handleExportAudit}
         onTriggerImport={() => addToast("Use server dual-persistence sync", "info")}
         onRecalculateStock={() => addToast("Stock valuation automatically refreshed against spot rate.", "info")}
@@ -1902,7 +1911,7 @@ export default function App() {
                 <>
                   <div className="flex justify-between items-center text-slate-300">
                     <span className="text-[11px] text-slate-400">Billing Cycle:</span>
-                    <span className="font-bold text-white">{localConfig.activeMonth || '2026-03'}</span>
+                    <span className="font-bold text-white">{viewedLocalMonth || localConfig.activeMonth || '2026-03'}</span>
                   </div>
                   <div className="flex justify-between items-center text-slate-300">
                     <span className="text-[11px] text-slate-400">Active Rentals:</span>
@@ -1922,7 +1931,16 @@ export default function App() {
 
         {/* ================= MAIN CONTENT VIEWPORT ================= */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6 overflow-y-auto">
-          {isGlobal ? (
+          {dataStale && (
+            <div role="status" className="rounded-xl border border-amber-700 bg-amber-950 p-3 text-sm text-amber-100">
+              {hasSnapshot ? 'Cached data may be stale. Changes are disabled until the ERP reconnects and refreshes.'
+                : 'Waiting for an authoritative ERP snapshot.'}
+              <button type="button" disabled={loading} onClick={fetchAllData} className="ml-3 underline">
+                {loading ? 'Refreshing...' : 'Retry now'}
+              </button>
+            </div>
+          )}
+          {hasSnapshot && (isGlobal ? (
             // ================= GLOBAL PATH VIEWS =================
             <div>
               {activeGlobalTab === 'dashboard' && (
@@ -1930,7 +1948,6 @@ export default function App() {
                   metrics={globalMetrics}
                   recentSales={enrichedRecentSales}
                   brandBreakdown={globalBrandBreakdown}
-                  onResetBaseline={handleResetGlobalBaseline}
                   onOpenSaleModal={() => { setSelectedGlobalSale(null); setIsGlobalSaleModalOpen(true); }}
                   onOpenMachineModal={() => { setSelectedGlobalMachine(null); setIsGlobalMachineModalOpen(true); }}
                   onPrintInvoice={(saleItem) => {
@@ -2041,6 +2058,8 @@ export default function App() {
                   currentUser={currentUser}
                   addToast={addToast}
                   onRefreshGlobalMachines={fetchAllData}
+                  dataStale={dataStale}
+                  machines={globalMachines}
                 />
               )}
 
@@ -2065,7 +2084,7 @@ export default function App() {
                   onSendAlert={handleSendSingleAlert}
                   onSendBatchAlerts={handleSendBatchAlerts}
                   onOpenAlertLogs={() => setIsLocalAlertLogsModalOpen(true)}
-                  activeMonth={localConfig.activeMonth || '2026-03'}
+                  activeMonth={viewedLocalMonth || localConfig.activeMonth || '2026-03'}
                   allMonths={localConfig.allMonths || ['2026-01', '2026-02', '2026-03']}
                   onSwitchMonth={handleSwitchLocalMonth}
                   onCreateNewMonth={handleCreateNewLocalMonth}
@@ -2088,7 +2107,6 @@ export default function App() {
               {activeLocalTab === 'yard_warehouse' && (
                 <LocalMachineryMaster
                   machines={localMachines}
-                  customers={localCustomers}
                   onOpenAddModal={() => { setSelectedLocalYardMachine(null); setIsLocalYardMachineModalOpen(true); }}
                   onOpenEditModal={(m) => { setSelectedLocalYardMachine(m); setIsLocalYardMachineModalOpen(true); }}
                   onDeleteMachine={handleDeleteLocalYardMachine}
@@ -2105,10 +2123,11 @@ export default function App() {
                   payments={localPayments}
                   machines={localMachines}
                   partners={localPartners}
-                  activeMonth={localConfig.activeMonth || 'August 2026'}
+                  activeMonth={viewedLocalMonth || localConfig.activeMonth || 'August 2026'}
                   allMonths={localConfig.allMonths || ['August 2026', 'September 2026', 'October 2026', 'November 2026']}
                   onSwitchMonth={handleSwitchLocalMonth}
                   onAssignMachine={handleAssignCustomerMachine}
+                  readOnly={dataStale}
                   onUpdateRental={handleUpdateCustomerRental}
                   onDeleteRental={handleDeleteCustomerRental}
                   onOpenNewCustomer={() => {
@@ -2125,7 +2144,7 @@ export default function App() {
                     setLocalPaymentModalMode('ADD');
                     setPrefilledPaymentCustomer(c);
                     setSelectedLocalPayment(null);
-                    setPaymentModalActiveMonth(monthOverride || localConfig.activeMonth || 'August 2026');
+                    setPaymentModalActiveMonth(monthOverride || viewedLocalMonth || localConfig.activeMonth || 'August 2026');
                     setIsLocalPaymentModalOpen(true);
                   }}
                   onOpenReturnModal={(c, r) => {
@@ -2150,7 +2169,7 @@ export default function App() {
                 <LocalPaymentsLedger
                   payments={localPayments}
                   customers={localCustomers}
-                  activeMonth={localConfig.activeMonth || 'October 2026'}
+                  activeMonth={viewedLocalMonth || localConfig.activeMonth || 'October 2026'}
                   onSwitchMonth={handleSwitchLocalMonth}
                   onOpenNewPayment={() => {
                     setLocalPaymentModalMode('ADD');
@@ -2181,7 +2200,7 @@ export default function App() {
               {activeLocalTab === 'yard_returns' && (
                 <LocalReturnsWorkflow
                   customers={localCustomers}
-                  activeMonth={localConfig.activeMonth || 'October 2026'}
+                  activeMonth={viewedLocalMonth || localConfig.activeMonth || 'October 2026'}
                   onSwitchMonth={handleSwitchLocalMonth}
                   onOpenReturnModal={() => {
                     setSelectedReturnCustomer(null);
@@ -2196,7 +2215,7 @@ export default function App() {
               {activeLocalTab === 'expenses' && (
                 <LocalExpensesLedger
                   expenses={localExpenses}
-                  activeMonth={localConfig.activeMonth || 'October 2026'}
+                  activeMonth={viewedLocalMonth || localConfig.activeMonth || 'October 2026'}
                   onSwitchMonth={handleSwitchLocalMonth}
                   onOpenNewExpense={() => { setSelectedLocalExpense(null); setIsLocalExpenseModalOpen(true); }}
                   onOpenEditExpense={(e) => { setSelectedLocalExpense(e); setIsLocalExpenseModalOpen(true); }}
@@ -2208,7 +2227,7 @@ export default function App() {
                 <LocalRentalPartners
                   partners={localPartners}
                   customers={localCustomers}
-                  activeMonth={localConfig.activeMonth || 'October 2026'}
+                  activeMonth={viewedLocalMonth || localConfig.activeMonth || 'October 2026'}
                   onSwitchMonth={handleSwitchLocalMonth}
                   onPrintDoc={(docData) => setLocalDocModalData(docData)}
                   onSavePartner={async (partnerData, mode) => {
@@ -2255,7 +2274,7 @@ export default function App() {
                       const partner = localPartners.find(p => p.id === partnerId);
                       if (!partner) return;
                       const updatedPayments = [...(partner.payments || []), { ...paymentData, id: 'pp_' + Date.now() }];
-                      const res = await api.updateLocalPartner(partnerId, { payments: updatedPayments });
+                      const res = await api.updateLocalPartner(partnerId, { payments: updatedPayments, __v: partner.__v ?? 0 });
                       if (res.success) {
                         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
                         addToast('Payment to partner recorded.', 'success');
@@ -2269,7 +2288,7 @@ export default function App() {
                       const partner = localPartners.find(p => p.id === partnerId);
                       if (!partner) return;
                       const updatedPayments = (partner.payments || []).filter(p => p.id !== paymentId);
-                      const res = await api.updateLocalPartner(partnerId, { payments: updatedPayments });
+                      const res = await api.updateLocalPartner(partnerId, { payments: updatedPayments, __v: partner.__v ?? 0 });
                       if (res.success) {
                         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
                         addToast('Partner payment deleted.', 'info');
@@ -2288,7 +2307,7 @@ export default function App() {
                   payments={localPayments}
                   expenses={localExpenses}
                   partners={localPartners}
-                  config={localConfig}
+                  config={{ ...localConfig, activeMonth: viewedLocalMonth || localConfig.activeMonth }}
                   companyInfo={localConfig?.companyInfo}
                   bankInfo={localConfig?.bankInfo}
                 />
@@ -2305,7 +2324,7 @@ export default function App() {
                 />
               )}
             </div>
-          )}
+          ))}
         </main>
       </div>
 
@@ -2313,9 +2332,10 @@ export default function App() {
       {/* Global Modals */}
       <GlobalSaleModal
         isOpen={isGlobalSaleModalOpen}
+        readOnly={dataStale}
         initialData={selectedGlobalSale}
         sale={selectedGlobalSale}
-        machines={globalMachines}
+        machines={globalStockRows(globalMachines, globalSales)}
         ownershipRules={machineOwnershipRules}
         clients={globalClients}
         usdRate={globalConfig.usdRate || 330}
@@ -2390,7 +2410,7 @@ export default function App() {
         isOpen={isLocalPaymentModalOpen}
         customers={localCustomers}
         prefilledCustomer={prefilledPaymentCustomer}
-        activeMonth={paymentModalActiveMonth || localConfig.activeMonth || 'August 2026'}
+        activeMonth={paymentModalActiveMonth || viewedLocalMonth || localConfig.activeMonth || 'August 2026'}
         initialData={selectedLocalPayment}
         mode={localPaymentModalMode}
         onClose={() => setIsLocalPaymentModalOpen(false)}

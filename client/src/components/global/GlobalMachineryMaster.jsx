@@ -1,3 +1,4 @@
+import { globalStockRows } from '../../utils/inventory';
 import React, { useState, useMemo } from 'react';
 import { 
   Boxes, 
@@ -28,17 +29,12 @@ export function GlobalMachineryMaster({
 
   // Compute live metrics for each machine
   const computedList = useMemo(() => {
-    return machines.map(m => {
+    return globalStockRows(machines, sales).map(m => {
       const baseCostLKR = (parseFloat(m.usdPrice) || 0) * usdRate;
       const totalCostLKR = baseCostLKR + (parseFloat(m.taxLKR) || 0);
       const wholesaleProfit = (parseFloat(m.wholesalePrice) || 0) - totalCostLKR;
       const retailProfit = (parseFloat(m.retailPrice) || 0) - totalCostLKR;
 
-      const totalSold = (sales || [])
-        .filter(s => !s.cancelled && s.machineId === m.id)
-        .reduce((sum, item) => sum + (parseInt(item.qty) || 0), 0);
-
-      const availableStock = Math.max(0, (parseInt(m.initialStock) || 0) - totalSold);
       const wsMarginPct = totalCostLKR > 0 ? ((wholesaleProfit / totalCostLKR) * 100).toFixed(1) : "0.0";
       const rtMarginPct = totalCostLKR > 0 ? ((retailProfit / totalCostLKR) * 100).toFixed(1) : "0.0";
 
@@ -48,8 +44,6 @@ export function GlobalMachineryMaster({
         totalCostLKR,
         wholesaleProfit,
         retailProfit,
-        totalSold,
-        availableStock,
         wsMarginPct,
         rtMarginPct
       };
@@ -82,7 +76,7 @@ export function GlobalMachineryMaster({
         m.brand,
         `"${m.model}"`,
         `"${m.name || ''}"`,
-        m.initialStock,
+        m.grossStock,
         m.totalSold,
         m.availableStock,
         m.usdPrice,
@@ -214,7 +208,7 @@ export function GlobalMachineryMaster({
                       <div className="font-bold text-white">{m.model}</div>
                       <div className="text-[11px] text-slate-400">{m.name}</div>
                     </td>
-                    <td className="px-4 py-3 text-center font-mono text-slate-300">{m.initialStock}</td>
+                    <td className="px-4 py-3 text-center font-mono text-slate-300">{m.grossStock}</td>
                     <td className="px-4 py-3 text-center font-mono text-amber-400 font-bold">{m.totalSold}</td>
                     <td className="px-4 py-3 text-center font-mono">
                       <span className={`px-2 py-0.5 rounded-md font-bold ${
@@ -226,7 +220,7 @@ export function GlobalMachineryMaster({
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-amber-300 font-bold">
-                      ${m.usdPrice.toLocaleString('en-US')}
+                      ${Number(m.usdPrice ?? 0).toLocaleString('en-US')}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-slate-400">
                       {formatLKR(m.taxLKR)}

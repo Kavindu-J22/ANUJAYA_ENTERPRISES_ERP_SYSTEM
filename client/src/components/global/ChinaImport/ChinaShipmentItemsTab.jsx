@@ -13,8 +13,11 @@ import {
 } from 'lucide-react';
 import { formatLKR, formatUSD } from '../../../utils/formatters';
 
-export function ChinaShipmentItemsTab({ shipment, onUpdateShipmentStatus, onOpenIntakeTab }) {
-  if (!shipment) return null;
+export function ChinaShipmentItemsTab(props) {
+  return props.shipment ? <ChinaShipmentItemsTabContent {...props} /> : null;
+}
+
+function ChinaShipmentItemsTabContent({ shipment, onUpdateShipmentStatus, onOpenIntakeTab }) {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterBrand, setFilterBrand] = useState('ALL');

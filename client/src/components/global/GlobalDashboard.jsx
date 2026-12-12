@@ -6,7 +6,6 @@ import {
   TrendingUp, 
   Warehouse, 
   FileText, 
-  RotateCcw, 
   PlusCircle, 
   ShoppingCart,
   Printer,
@@ -23,7 +22,6 @@ export function GlobalDashboard({
   metrics = {},
   recentSales = [],
   brandBreakdown = [],
-  onResetBaseline,
   onOpenSaleModal,
   onOpenMachineModal,
   onPrintInvoice,
@@ -63,20 +61,11 @@ export function GlobalDashboard({
               Consortium Executive Financial & Capital Summary
             </h2>
             <p className="text-xs text-slate-400 font-mono">
-              Consortium Fleet: <strong className="text-white">{metrics.skuCount || 26}</strong> SKU Models • <strong className="text-white">{metrics.totalFleetCapacity || 0}</strong> Sets Baseline Capacity • 50/50 Dual Entity Clearing
+              Consortium Fleet: <strong className="text-white">{metrics.skuCount ?? 0}</strong> SKU Models • <strong className="text-white">{metrics.totalFleetCapacity || 0}</strong> Sets Baseline Capacity • 50/50 Dual Entity Clearing
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {currentUser?.role === 'ADMIN' && (
-              <button
-                onClick={onResetBaseline}
-                className="text-xs bg-carbon-850 hover:bg-rose-950/60 text-slate-300 hover:text-rose-300 border border-carbon-700 hover:border-rose-800 px-3.5 py-2.5 rounded-xl transition flex items-center gap-2 font-mono shadow-sm"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset Baseline</span>
-              </button>
-            )}
             <button
               onClick={onOpenSaleModal}
               className="bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-500 hover:from-emerald-500 hover:to-teal-400 text-white text-xs font-bold px-4 py-2.5 rounded-xl shadow-lg shadow-emerald-950/60 transition flex items-center gap-2"

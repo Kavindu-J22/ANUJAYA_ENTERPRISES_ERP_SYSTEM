@@ -52,7 +52,7 @@ export function LocalYardMachineModal({
         model: machine.model || '',
         category: machine.category || 'Single Needle Lockstitch',
         serialNumbers: machine.serialNumbers || '',
-        totalYardStock: machine.totalYardStock || 1,
+        totalYardStock: machine.totalYardStock ?? 1,
         standardMonthlyRent: machine.standardMonthlyRent || 4500,
         acquisitionCost: machine.acquisitionCost || 35000,
         motorSpec: machine.motorSpec || '550W Energy Saving Servo Motor',
@@ -99,7 +99,7 @@ export function LocalYardMachineModal({
     }
     onSave({
       ...formData,
-      totalYardStock: parseInt(formData.totalYardStock) || 1,
+      totalYardStock: Number(formData.totalYardStock),
       standardMonthlyRent: parseFloat(formData.standardMonthlyRent) || 0,
       acquisitionCost: parseFloat(formData.acquisitionCost) || 0
     });

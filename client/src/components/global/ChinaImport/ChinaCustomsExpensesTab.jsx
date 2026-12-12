@@ -17,7 +17,7 @@ export function ChinaCustomsExpensesTab({ shipment, onOpenCustomsExpenseModal, o
   const isItemOwnership = summary.settlementMode === 'item_ownership' || shipment.settlementMode === 'item_ownership';
 
   const totalEstimatedTaxLkr = Number(summary.estimatedTaxTotalLkr ?? summary.budgetCustomsLkr ?? 0);
-  const totalActualCustomsPaid = Number(summary.totalCustomsActual ?? expenses.reduce((sum, e) => sum + (Number(e.actualLkr || e.estimatedLkr) || 0), 0));
+  const totalActualCustomsPaid = Number(summary.totalCustomsActual ?? expenses.filter(e => e.status === 'Paid').reduce((sum, e) => sum + Number(e.actualLkr ?? e.estimatedLkr ?? 0), 0));
   const totalSupplierCostLkr = Number(summary.totalSupplierCostLkr ?? ((Number(shipment.fobUsd) || 0) * (Number(shipment.budgetUsdRate) || 330)));
   const estimatedLandedTotal = Number(summary.estimatedLandedCostTotalLkr ?? (totalSupplierCostLkr + totalEstimatedTaxLkr));
   const actualLandedTotal = Number(summary.actualLandedCostTotalLkr ?? (totalSupplierCostLkr + (totalActualCustomsPaid > 0 ? totalActualCustomsPaid : totalEstimatedTaxLkr)));

@@ -1,11 +1,4 @@
-const fs = require('fs');
-const path = require('path');
-const mongoose = require('mongoose');
-
-const {
-  GLOBAL_MACHINES_BASELINE,
-  GLOBAL_CLIENTS_BASELINE,
-} = require('./seeds');
+const { randomUUID } = require('node:crypto');
 
 const GlobalMachine = require('../models/GlobalMachine');
 const GlobalClient = require('../models/GlobalClient');
@@ -21,52 +14,56 @@ const LocalExpense = require('../models/LocalExpense');
 const LocalConfig = require('../models/LocalConfig');
 const AlertLog = require('../models/AlertLog');
 const ChinaShipment = require('../models/ChinaShipment');
-const { calculateShipmentFinancialSummary } = require('../services/chinaImportService');
 
-const STORE_FILE = path.join(__dirname, 'persistent-store.json');
+const { fail, numeric, cleanFields, modelFields, runMutation, transaction, lockLocalInventory, getAuditEvents } = require('../services/integrity');
+const { idQuery: toIdQuery, grossStock, activeSold, saleFields, globalMachineFields, checkSaleMovement } = require('../services/globalInventory');
+const { allocations, loadYard, validateAllocations, prepareRentals, auditAllocationChanges } = require('../services/localInventory');
+const { withSummary, receiveChinaShipmentStock } = require('../services/chinaInventory');
 
-// ─────────────────────────────────────────────────────────────
-// IMPORTANT DESIGN NOTE:
-// When MongoDB Atlas is CONNECTED (isDbActive() === true) every
-// operation goes DIRECTLY to MongoDB. The local persistent-store
-// is NEVER read or written. This prevents "ghost" data from a
-// stale JSON file overriding Atlas, and prevents deleted records
-// from reappearing.
-//
-// The local store is a pure emergency fallback used ONLY when
-// MongoDB is unreachable (e.g. network outage). In production
-// on Render, MongoDB Atlas is always connected.
-// ─────────────────────────────────────────────────────────────
-
-function isDbActive() {
-  return mongoose.connection && mongoose.connection.readyState === 1;
+function replayDocument(Model) {
+  return { replay: (id, session) => Model.findOne({ id }).session(session || null).lean() };
 }
 
-function toIdQuery(id) {
-  if (!id) return { id };
-  const strId = String(id);
-  if (mongoose.Types.ObjectId.isValid(strId)) {
-    return { $or: [{ id: strId }, { _id: strId }] };
+function checkVersion(doc, version) {
+  if (version !== (doc.__v ?? 0)) fail(409, 'This record changed. Refresh it before retrying.');
+}
+
+async function createRecord(Model, data, context, defaults, requireKey = false) {
+  const input = modelFields(Model, data);
+  const scope = `${Model.modelName}:create`;
+  return runMutation(scope, input, context, async session => {
+    const [created] = await Model.create([{ ...input, ...defaults() }], { session });
+    return created.toObject();
+  }, { ...replayDocument(Model), requireKey });
+}
+
+async function updateRecord(Model, id, data) {
+  const updates = modelFields(Model, data, ['id']);
+  const filter = toIdQuery(id);
+  if (data.__v !== undefined) {
+    if (!Number.isSafeInteger(data.__v) || data.__v < 0) fail(400, 'Invalid record version.');
+    filter.$and = [{ $or: data.__v === 0 ? [{ __v: 0 }, { __v: { $exists: false } }] : [{ __v: data.__v }] }];
   }
-  return { id: strId };
+  const result = await Model.findOneAndUpdate(filter, { $set: updates, $inc: { __v: 1 } },
+    { returnDocument: 'after', runValidators: true }).lean();
+  if (!result) fail(data.__v === undefined ? 404 : 409, 'Record changed or was removed. Refresh before retrying.');
+  return result;
 }
 
-// ── Emergency Fallback Local Store (only used when MongoDB is DOWN) ──
+function partnerFields(data) {
+  const updated = { ...data };
+  for (const field of ['purchases', 'returns', 'payments']) {
+    if (!Object.hasOwn(updated, field)) continue;
+    if (!Array.isArray(updated[field])) fail(400, `Invalid ${field} list.`);
+    const model = { schema: LocalPartner.schema.path(field).schema };
+    const entries = updated[field].map(item => modelFields(model, item));
+    if (new Set(entries.map(item => item.id)).size !== entries.length) fail(400, `Duplicate ${field} identifier.`);
+    updated[field] = entries;
+  }
+  return updated;
+}
 
-function getEmptyFallbackStore() {
-  return {
-    globalMachines: JSON.parse(JSON.stringify(GLOBAL_MACHINES_BASELINE)),
-    globalClients: JSON.parse(JSON.stringify(GLOBAL_CLIENTS_BASELINE)),
-    globalSales: [],
-    globalDisbursements: [],
-    globalConfig: { usdRate: 330.00, lang: 'en' },
-    chinaShipments: [],
-    localMachines: [],
-    localCustomers: [],
-    localPayments: [],
-    localPartners: [],
-    localExpenses: [],
-    localConfig: {
+const LOCAL_CONFIG_DEFAULTS = {
       activeMonth: "2026-10",
       allMonths: ["2026-10"],
       company: {
@@ -92,636 +89,395 @@ function getEmptyFallbackStore() {
         adminNotificationEmail: "anujayaenterprises.info@gmail.com",
         cronHour: 8
       }
-    },
-    alertLogs: []
-  };
-}
+    };
 
-let inMemoryFallback = null;
-
-function loadFallbackStore() {
-  if (inMemoryFallback) return inMemoryFallback;
-  try {
-    if (fs.existsSync(STORE_FILE)) {
-      const raw = fs.readFileSync(STORE_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      // Only use the fallback store if it has the right shape; otherwise reset
-      if (parsed && typeof parsed === 'object') {
-        inMemoryFallback = parsed;
-        // Ensure required keys exist
-        if (!inMemoryFallback.localConfig) inMemoryFallback.localConfig = getEmptyFallbackStore().localConfig;
-        if (!inMemoryFallback.globalConfig) inMemoryFallback.globalConfig = { usdRate: 330.00, lang: 'en' };
-        return inMemoryFallback;
-      }
-    }
-  } catch (err) {
-    console.warn('[FallbackStore] Read error:', err.message);
-  }
-  inMemoryFallback = getEmptyFallbackStore();
-  saveFallbackStore();
-  return inMemoryFallback;
-}
-
-function saveFallbackStore() {
-  try {
-    fs.writeFileSync(STORE_FILE, JSON.stringify(inMemoryFallback, null, 2), 'utf-8');
-  } catch (err) {
-    console.warn('[FallbackStore] Write error:', err.message);
-  }
-}
-
-// Seed MongoDB only if a collection is completely empty (first-ever startup)
-async function seedMongoIfEmpty() {
-  if (!isDbActive()) return;
-  try {
-    const gCount = await GlobalMachine.countDocuments();
-    if (gCount === 0) {
-      console.log('[Seed] Seeding GlobalMachines baseline...');
-      await GlobalMachine.insertMany(GLOBAL_MACHINES_BASELINE);
-    }
-
-    const gcCount = await GlobalClient.countDocuments();
-    if (gcCount === 0) {
-      console.log('[Seed] Seeding GlobalClients baseline...');
-      await GlobalClient.insertMany(GLOBAL_CLIENTS_BASELINE);
-    }
-
-    const cfgCount = await GlobalConfig.countDocuments();
-    if (cfgCount === 0) {
-      await GlobalConfig.create({ usdRate: 330.00, lang: 'en' });
-    }
-
-    const lcfgCount = await LocalConfig.countDocuments();
-    if (lcfgCount === 0) {
-      await LocalConfig.create(getEmptyFallbackStore().localConfig);
-    }
-
-    // DO NOT seed LocalMachines, LocalCustomers, LocalPayments, LocalPartners,
-    // LocalExpenses, or ChinaShipments — these must be entered by the user.
-    console.log('[Seed] MongoDB verification completed. Fresh system ready.');
-  } catch (err) {
-    console.warn('[Seed] Warning:', err.message);
-  }
-}
-
-// Trigger seed check when Mongoose first connects
-mongoose.connection.on('connected', () => {
-  seedMongoIfEmpty();
-});
-
-// ===============================================================
-// STORE METHODS
-// Rule: when isDbActive() === true  →  MongoDB ONLY (no local store)
-//       when isDbActive() === false →  local fallback store ONLY
-// ===============================================================
 const store = {
 
   // ═══════════════ GLOBAL MACHINES ═══════════════
-  async getGlobalMachines() {
-    if (isDbActive()) {
-      try { return await GlobalMachine.find().sort({ id: 1 }).lean(); }
-      catch (err) { console.warn('[Store] getGlobalMachines DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().globalMachines || [];
+  async getGlobalMachines(session) {
+    return GlobalMachine.find().sort({ id: 1 }).session(session || null).lean();
   },
 
-  async addGlobalMachine(data) {
-    if (!data.id) {
-      const machines = await this.getGlobalMachines();
-      const maxNum = machines.reduce((max, m) => {
-        const match = String(m.id || '').match(/M-(\d+)/i);
-        return match ? Math.max(max, parseInt(match[1], 10)) : max;
-      }, 0);
-      data.id = `M-${String(maxNum + 1).padStart(2, '0')}`;
-    }
-    if (isDbActive()) {
-      try { return (await GlobalMachine.create(data)).toObject(); }
-      catch (err) { console.warn('[Store] addGlobalMachine DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalMachines = s.globalMachines || [];
-    const idx = s.globalMachines.findIndex(x => x.id === data.id);
-    if (idx !== -1) s.globalMachines[idx] = { ...s.globalMachines[idx], ...data };
-    else s.globalMachines.push(data);
-    saveFallbackStore();
-    return data;
+  async getGlobalInventory() {
+    return transaction(async session => ({
+      machines: await this.getGlobalMachines(session),
+      sales: await this.getGlobalSales(session)
+    }));
   },
 
-  async updateGlobalMachine(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await GlobalMachine.findOneAndUpdate(toIdQuery(id), data, { new: true, runValidators: false }).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateGlobalMachine DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    const idx = (s.globalMachines || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.globalMachines[idx] = { ...s.globalMachines[idx], ...data, id }; saveFallbackStore(); return s.globalMachines[idx]; }
-    return null;
+  async addGlobalMachine(data, context) {
+    const input = globalMachineFields(data, true);
+    return runMutation('global-machine:create', input, context, async (session, audit) => {
+      const id = input.id || `M-${randomUUID()}`;
+      const [machine] = await GlobalMachine.create([{ ...input, id }], { session });
+      await audit('global.machine-created', { machineId: id, before: 0, delta: machine.initialStock, after: machine.initialStock });
+      return machine.toObject();
+    }, replayDocument(GlobalMachine));
   },
 
-  async deleteGlobalMachine(id) {
-    if (isDbActive()) {
-      try { await GlobalMachine.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteGlobalMachine DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalMachines = (s.globalMachines || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+  async updateGlobalMachine(id, data, context) {
+    const updates = globalMachineFields(data, false);
+    return runMutation(`global-machine:update:${id}`, data, context, async (session, audit) => {
+      const machine = await GlobalMachine.findOne(toIdQuery(id)).session(session).lean();
+      if (!machine) fail(404, 'Machine not found.');
+      const before = grossStock(machine);
+      const after = updates.initialStock ?? before;
+      if (before !== after) {
+        if (data.updatedAt && new Date(data.updatedAt).getTime() !== machine.updatedAt?.getTime()) {
+          fail(409, 'Inventory changed since this form was opened. Reload the machine before editing stock.');
+        }
+        if (after < await activeSold(machine.id, session)) fail(409, 'Gross stock cannot be below confirmed sales.');
+        await audit('global.stock-adjusted', { machineId: machine.id, before, delta: after - before, after });
+      }
+      return GlobalMachine.findByIdAndUpdate(machine._id, { $set: updates }, { returnDocument: 'after', runValidators: true, session }).lean();
+    }, replayDocument(GlobalMachine));
   },
 
-  async resetGlobalBaseline() {
-    if (isDbActive()) {
-      try {
-        await GlobalMachine.deleteMany({});
-        await GlobalMachine.insertMany(GLOBAL_MACHINES_BASELINE);
-        await GlobalSale.deleteMany({});
-        await GlobalDisbursement.deleteMany({});
-        await GlobalConfig.findOneAndUpdate({}, { usdRate: 330.00, lang: 'en' }, { upsert: true });
-        return true;
-      } catch (err) { console.warn('[Store] resetGlobalBaseline DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalMachines = JSON.parse(JSON.stringify(GLOBAL_MACHINES_BASELINE));
-    s.globalClients = JSON.parse(JSON.stringify(GLOBAL_CLIENTS_BASELINE));
-    s.globalSales = [];
-    s.globalDisbursements = [];
-    s.globalConfig = { usdRate: 330.00, lang: 'en' };
-    saveFallbackStore();
-    return true;
+  async deleteGlobalMachine(id, context) {
+    return runMutation(`global-machine:delete:${id}`, {}, context, async (session, audit) => {
+      const machine = await GlobalMachine.findOne(toIdQuery(id)).session(session).lean();
+      if (!machine) return true;
+      if (await GlobalSale.exists({ machineId: machine.id }).session(session) ||
+          await ChinaShipment.exists({ 'goodsReceipts.itemsReceived.globalMachineId': machine.id }).session(session)) {
+        fail(409, 'This SKU has recorded sales or goods receipts.');
+      }
+      await GlobalMachine.deleteOne({ _id: machine._id }, { session });
+      const before = grossStock(machine);
+      await audit('global.machine-removed', { machineId: machine.id, before, delta: -before, after: 0 });
+      return true;
+    });
   },
 
-  // ═══════════════ GLOBAL CLIENTS ═══════════════
   async getGlobalClients() {
-    if (isDbActive()) {
-      try { return await GlobalClient.find().sort({ code: 1 }).lean(); }
-      catch (err) { console.warn('[Store] getGlobalClients DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().globalClients || [];
+    return await GlobalClient.find().sort({ code: 1 }).lean();
   },
 
-  async addGlobalClient(data) {
-    if (!data.id) data.id = `gc_${Date.now()}`;
-    if (!data.code) {
-      const clients = await this.getGlobalClients();
-      const maxNum = clients.reduce((max, c) => {
-        const match = String(c.code || '').match(/GC-(\d+)/i);
-        return match ? Math.max(max, parseInt(match[1], 10)) : max;
-      }, 0);
-      data.code = `GC-${String(maxNum + 1).padStart(2, '0')}`;
-    }
-    if (isDbActive()) {
-      try { return (await GlobalClient.create(data)).toObject(); }
-      catch (err) { console.warn('[Store] addGlobalClient DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalClients = s.globalClients || [];
-    s.globalClients.push(data);
-    saveFallbackStore();
-    return data;
+  async addGlobalClient(data, context) {
+    const id = data.id;
+    return createRecord(GlobalClient, data, context, () => ({
+      id: id || `gc_${randomUUID()}`,
+      code: data.code || `GC-${randomUUID().slice(0, 8)}`
+    }));
   },
 
   async updateGlobalClient(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await GlobalClient.findOneAndUpdate(toIdQuery(id), data, { new: true, runValidators: false }).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateGlobalClient DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalClients = s.globalClients || [];
-    const idx = s.globalClients.findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.globalClients[idx] = { ...s.globalClients[idx], ...data, id }; saveFallbackStore(); return s.globalClients[idx]; }
-    return null;
+    return updateRecord(GlobalClient, id, data);
   },
 
   async deleteGlobalClient(id) {
-    if (isDbActive()) {
-      try { await GlobalClient.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteGlobalClient DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalClients = (s.globalClients || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+    await GlobalClient.findOneAndDelete(toIdQuery(id)); return true;
   },
 
   // ═══════════════ GLOBAL SALES ═══════════════
-  async getGlobalSales() {
-    if (isDbActive()) {
-      try { return await GlobalSale.find().sort({ createdAt: -1 }).lean(); }
-      catch (err) { console.warn('[Store] getGlobalSales DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().globalSales || [];
+  async getGlobalSales(session) {
+    return GlobalSale.find().sort({ createdAt: -1 }).session(session || null).lean();
   },
 
-  async addGlobalSale(sale) {
-    if (!sale.id) sale.id = `INV-${Math.floor(100000 + Math.random() * 900000)}`;
-    if (isDbActive()) {
-      try { return (await GlobalSale.create(sale)).toObject(); }
-      catch (err) { console.warn('[Store] addGlobalSale DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalSales = s.globalSales || [];
-    s.globalSales.unshift(sale);
-    saveFallbackStore();
-    return sale;
+  async addGlobalSale(sale, context, request = sale) {
+    const input = saleFields(sale, true);
+    return runMutation('global-sale:create', request, context, async (session, audit) => {
+      const id = input.id || `INV-${randomUUID()}`;
+      const next = { ...input, id };
+      const changes = await checkSaleMovement(null, next, session);
+      const [created] = await GlobalSale.create([next], { session });
+      for (const change of changes) await audit('global.sale-created', { ...change, saleId: id });
+      return created.toObject();
+    }, { ...replayDocument(GlobalSale), requireKey: true });
   },
 
-  async updateGlobalSale(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await GlobalSale.findOneAndUpdate(toIdQuery(id), data, { new: true, runValidators: false }).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateGlobalSale DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    const idx = (s.globalSales || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.globalSales[idx] = { ...s.globalSales[idx], ...data, id }; saveFallbackStore(); return s.globalSales[idx]; }
-    return null;
+  async updateGlobalSale(id, data, context) {
+    const updates = saleFields(data, false);
+    return runMutation(`global-sale:update:${id}`, data, context, async (session, audit) => {
+      const previous = await GlobalSale.findOne(toIdQuery(id)).session(session).lean();
+      if (!previous) fail(404, 'Sale not found.');
+      if (data.__v !== undefined) checkVersion(previous, data.__v);
+      const next = { ...previous, ...updates };
+      const changes = await checkSaleMovement(previous, next, session);
+      const event = next.cancelled === previous.cancelled
+        ? 'global.sale-edited' : next.cancelled ? 'global.sale-cancelled' : 'global.sale-restored';
+      const updated = await GlobalSale.findByIdAndUpdate(previous._id,
+        { $set: updates, $inc: { __v: 1 } }, { returnDocument: 'after', runValidators: true, session }).lean();
+      for (const change of changes) await audit(event, { ...change, saleId: previous.id });
+      return updated;
+    }, replayDocument(GlobalSale));
   },
 
   async deleteGlobalSale(id) {
-    if (isDbActive()) {
-      try { await GlobalSale.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteGlobalSale DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalSales = (s.globalSales || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+    return transaction(async session => {
+      const sale = await GlobalSale.findOne(toIdQuery(id)).session(session).lean();
+      if (!sale) return true;
+      if (!sale.cancelled) fail(409, 'Cancel the sale before deleting it.');
+      await GlobalSale.deleteOne({ _id: sale._id }, { session });
+      return true;
+    });
   },
 
   // ═══════════════ GLOBAL DISBURSEMENTS ═══════════════
   async getGlobalDisbursements() {
-    if (isDbActive()) {
-      try { return await GlobalDisbursement.find().sort({ createdAt: -1 }).lean(); }
-      catch (err) { console.warn('[Store] getGlobalDisbursements DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().globalDisbursements || [];
+    return await GlobalDisbursement.find().sort({ createdAt: -1 }).lean();
   },
 
-  async addGlobalDisbursement(disb) {
-    if (!disb.id) disb.id = `DIS-${Date.now()}`;
-    if (isDbActive()) {
-      try { return (await GlobalDisbursement.create(disb)).toObject(); }
-      catch (err) { console.warn('[Store] addGlobalDisbursement DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalDisbursements = s.globalDisbursements || [];
-    s.globalDisbursements.unshift(disb);
-    saveFallbackStore();
-    return disb;
+  async addGlobalDisbursement(disb, context) {
+    const id = disb.id;
+    return createRecord(GlobalDisbursement, disb, context, () => ({
+      id: id || `DIS-${randomUUID()}`
+    }), true);
   },
 
   async updateGlobalDisbursement(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await GlobalDisbursement.findOneAndUpdate(toIdQuery(id), data, { new: true, runValidators: false }).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateGlobalDisbursement DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    const idx = (s.globalDisbursements || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.globalDisbursements[idx] = { ...s.globalDisbursements[idx], ...data, id }; saveFallbackStore(); return s.globalDisbursements[idx]; }
-    return null;
+    return updateRecord(GlobalDisbursement, id, data);
   },
 
   async deleteGlobalDisbursement(id) {
-    if (isDbActive()) {
-      try { await GlobalDisbursement.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteGlobalDisbursement DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalDisbursements = (s.globalDisbursements || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+    await GlobalDisbursement.findOneAndDelete(toIdQuery(id)); return true;
   },
 
   // ═══════════════ GLOBAL CONFIG ═══════════════
-  async getGlobalConfig() {
-    if (isDbActive()) {
-      try {
-        let cfg = await GlobalConfig.findOne().lean();
-        if (!cfg) cfg = (await GlobalConfig.create({ usdRate: 330.00, lang: 'en' })).toObject();
-        return cfg;
-      } catch (err) { console.warn('[Store] getGlobalConfig DB error:', err.message); }
-    }
-    return loadFallbackStore().globalConfig || { usdRate: 330.00, lang: 'en' };
+  async getGlobalConfig(session) {
+    return (await GlobalConfig.findOne().session(session || null).lean()) ?? { usdRate: 330, lang: 'en' };
   },
 
-  async updateGlobalConfig(data) {
-    if (isDbActive()) {
-      try {
-        return await GlobalConfig.findOneAndUpdate({}, data, { new: true, upsert: true, runValidators: false }).lean();
-      } catch (err) { console.warn('[Store] updateGlobalConfig DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.globalConfig = { ...s.globalConfig, ...data };
-    saveFallbackStore();
-    return s.globalConfig;
+  async updateGlobalConfig(data, session) {
+    const updates = modelFields(GlobalConfig, data, ['key']);
+    if ('usdRate' in updates) updates.usdRate = numeric(updates.usdRate, 'USD rate', { min: 0.01 });
+    const current = await GlobalConfig.findOne().session(session || null).lean();
+    const filter = current ? { _id: current._id } : { key: 'global_config' };
+    return GlobalConfig.findOneAndUpdate(filter, { $set: updates },
+      { returnDocument: 'after', upsert: !current, runValidators: true, session }).lean();
   },
 
   // ═══════════════ LOCAL MACHINES ═══════════════
   async getLocalMachines() {
-    if (isDbActive()) {
-      try { return await LocalMachine.find().sort({ id: 1 }).lean(); }
-      catch (err) { console.warn('[Store] getLocalMachines DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().localMachines || [];
+    return transaction(async session => {
+      const { machines, customers } = await loadYard(session);
+      const { counts } = allocations(customers, machines);
+      return machines.map(machine => {
+        const onRentCount = counts.get(machine.id) || 0;
+        return { ...machine, onRentCount, availableInYard: Math.max(0, (machine.totalYardStock ?? 0) - onRentCount) };
+      });
+    });
   },
 
-  async addLocalMachine(data) {
-    if (!data.id) {
-      const machines = await this.getLocalMachines();
-      const maxNum = machines.reduce((max, m) => {
-        const match = String(m.id || '').match(/LYM-(\d+)/i);
-        return match ? Math.max(max, parseInt(match[1], 10)) : max;
-      }, 0);
-      data.id = `LYM-${String(maxNum + 1).padStart(2, '0')}`;
-    }
-    if (!data.machineCode) data.machineCode = `YRD-${Date.now().toString().slice(-4)}`;
-    if (isDbActive()) {
-      try { return (await LocalMachine.create(data)).toObject(); }
-      catch (err) { console.warn('[Store] addLocalMachine DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localMachines = s.localMachines || [];
-    s.localMachines.unshift(data);
-    saveFallbackStore();
-    return data;
+  async addLocalMachine(data, context) {
+    const input = modelFields(LocalMachine, data);
+    input.totalYardStock = numeric(input.totalYardStock ?? 1, 'Yard stock', { integer: true });
+    return runMutation('local-machine:create', input, context, async (session, audit) => {
+      await lockLocalInventory(session);
+      const [machine] = await LocalMachine.create([{
+        ...input, id: input.id || `LYM-${randomUUID()}`,
+        machineCode: input.machineCode || `YRD-${randomUUID()}`
+      }], { session });
+      await audit('local.machine-created', { machineId: machine.id, before: 0, delta: machine.totalYardStock, after: machine.totalYardStock });
+      return machine.toObject();
+    }, replayDocument(LocalMachine));
   },
 
-  async updateLocalMachine(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await LocalMachine.findOneAndUpdate(
-          toIdQuery(id), { $set: data }, { new: true, runValidators: false }
-        ).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateLocalMachine DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    const idx = (s.localMachines || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.localMachines[idx] = { ...s.localMachines[idx], ...data, id }; saveFallbackStore(); return s.localMachines[idx]; }
-    return data;
+  async updateLocalMachine(id, data, context) {
+    const updates = modelFields(LocalMachine, data, ['id']);
+    if ('totalYardStock' in updates) updates.totalYardStock = numeric(updates.totalYardStock, 'Yard stock', { integer: true });
+    return runMutation(`local-machine:update:${id}`, data, context, async (session, audit) => {
+      await lockLocalInventory(session);
+      const machine = await LocalMachine.findOne(toIdQuery(id)).session(session).lean();
+      if (!machine) fail(404, 'Yard machine not found.');
+      if (data.__v !== undefined) checkVersion(machine, data.__v);
+      const { machines, customers } = await loadYard(session);
+      const { counts } = allocations(customers, machines);
+      const before = machine.totalYardStock ?? 0;
+      const after = updates.totalYardStock ?? before;
+      const active = counts.get(machine.id) || 0;
+      if (after !== before && after < active) fail(409, 'Yard stock cannot be below active rentals.');
+      const proposed = machines.map(item => item.id === machine.id ? { ...item, ...updates } : item);
+      const afterCounts = allocations(customers, proposed).counts;
+      if (machines.some(item => afterCounts.get(item.id) !== counts.get(item.id))) {
+        fail(409, 'This change would alter the inventory linkage of active legacy rentals.');
+      }
+      if (after !== before) await audit('local.stock-adjusted', { machineId: machine.id, before, delta: after - before, after });
+      return LocalMachine.findByIdAndUpdate(machine._id, { $set: updates, $inc: { __v: 1 } },
+        { returnDocument: 'after', runValidators: true, session }).lean();
+    }, replayDocument(LocalMachine));
   },
 
-  async deleteLocalMachine(id) {
-    if (isDbActive()) {
-      try { await LocalMachine.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteLocalMachine DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localMachines = (s.localMachines || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+  async deleteLocalMachine(id, context) {
+    return runMutation(`local-machine:delete:${id}`, {}, context, async (session, audit) => {
+      await lockLocalInventory(session);
+      const machine = await LocalMachine.findOne(toIdQuery(id)).session(session).lean();
+      if (!machine) return true;
+      const { machines, customers } = await loadYard(session);
+      if (allocations(customers, machines).counts.get(machine.id) ||
+          customers.some(customer => customer.rentals?.some(rental => rental.yardMachineId === machine.id))) {
+        fail(409, 'Yard machine is linked to customer rentals.');
+      }
+      await LocalMachine.deleteOne({ _id: machine._id }, { session });
+      const before = machine.totalYardStock ?? 0;
+      await audit('local.machine-removed', { machineId: machine.id, before, delta: -before, after: 0 });
+      return true;
+    });
   },
 
-  // ═══════════════ LOCAL CUSTOMERS ═══════════════
   async getLocalCustomers() {
-    if (isDbActive()) {
-      try { return await LocalCustomer.find().sort({ createdAt: 1 }).lean(); }
-      catch (err) { console.warn('[Store] getLocalCustomers DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().localCustomers || [];
+    return LocalCustomer.find().sort({ createdAt: 1 }).lean();
   },
 
-  async addLocalCustomer(cust) {
-    if (!cust.id) cust.id = 'c_' + Date.now();
-    if (!cust.code) {
-      const customers = await this.getLocalCustomers();
-      cust.code = `CUST-${String(customers.length + 1).padStart(3, '0')}`;
-    }
-    if (!Array.isArray(cust.rentals)) cust.rentals = [];
-    if (isDbActive()) {
-      try { return (await LocalCustomer.create(cust)).toObject(); }
-      catch (err) { console.warn('[Store] addLocalCustomer DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localCustomers = s.localCustomers || [];
-    s.localCustomers.unshift(cust);
-    saveFallbackStore();
-    return cust;
+  async addLocalCustomer(data, context) {
+    const input = modelFields(LocalCustomer, data);
+    return runMutation('local-customer:create', input, context, async (session, audit) => {
+      await lockLocalInventory(session);
+      const { customers, machines } = await loadYard(session);
+      const id = input.id || `c_${randomUUID()}`;
+      const rentals = prepareRentals(input.rentals ?? [], [], machines);
+      const code = input.code || `CUST-${String(customers.length + 1).padStart(3, '0')}`;
+      const before = allocations(customers, machines);
+      const after = allocations([...customers, { id, rentals }], machines);
+      validateAllocations(before, after, machines);
+      const [customer] = await LocalCustomer.create([{ ...input, id, code, rentals }], { session });
+      await auditAllocationChanges(before, machines, id, [], rentals, audit);
+      return customer.toObject();
+    }, replayDocument(LocalCustomer));
   },
 
-  async updateLocalCustomer(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await LocalCustomer.findOneAndUpdate(
-          toIdQuery(id), { $set: data }, { new: true, runValidators: false }
-        ).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateLocalCustomer DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    const idx = (s.localCustomers || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.localCustomers[idx] = { ...s.localCustomers[idx], ...data, id }; saveFallbackStore(); return s.localCustomers[idx]; }
-    return data;
+  async updateLocalCustomer(id, data, context) {
+    const updates = modelFields(LocalCustomer, data, ['id']);
+    return runMutation(`local-customer:update:${id}`, data, context, async (session, audit) => {
+      const customer = await LocalCustomer.findOne(toIdQuery(id)).session(session).lean();
+      if (!customer) fail(404, 'Customer not found.');
+      const next = { ...updates };
+      if ('rentals' in updates) {
+        checkVersion(customer, data.__v);
+        await lockLocalInventory(session);
+        const { customers, machines } = await loadYard(session);
+        next.rentals = prepareRentals(updates.rentals, customer.rentals || [], machines);
+        const before = allocations(customers, machines);
+        const after = allocations(customers.map(item => item.id === customer.id ? { ...item, rentals: next.rentals } : item), machines);
+        validateAllocations(before, after, machines);
+        await auditAllocationChanges(before, machines, customer.id, customer.rentals || [], next.rentals, audit);
+      } else if (data.__v !== undefined) {
+        checkVersion(customer, data.__v);
+      }
+      return LocalCustomer.findByIdAndUpdate(customer._id, { $set: next, $inc: { __v: 1 } },
+        { returnDocument: 'after', runValidators: true, session }).lean();
+    }, replayDocument(LocalCustomer));
   },
 
   async deleteLocalCustomer(id) {
-    if (isDbActive()) {
-      try { await LocalCustomer.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteLocalCustomer DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localCustomers = (s.localCustomers || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+    return transaction(async session => {
+      const customer = await LocalCustomer.findOne(toIdQuery(id)).session(session).lean();
+      if (!customer) return true;
+      if (customer.rentals?.some(rental => rental.status === 'Active') ||
+          await LocalPayment.exists({ customerId: customer.id }).session(session)) {
+        fail(409, 'Customer has active rentals or recorded payments.');
+      }
+      await LocalCustomer.deleteOne({ _id: customer._id }, { session });
+      return true;
+    });
   },
 
-  // ═══════════════ LOCAL PAYMENTS ═══════════════
   async getLocalPayments() {
-    if (isDbActive()) {
-      try { return await LocalPayment.find().sort({ createdAt: -1 }).lean(); }
-      catch (err) { console.warn('[Store] getLocalPayments DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().localPayments || [];
+    return await LocalPayment.find().sort({ createdAt: -1 }).lean();
   },
 
-  async addLocalPayment(pay) {
-    if (!pay.id) pay.id = 'pay_' + Date.now();
-    if (isDbActive()) {
-      try { return (await LocalPayment.create(pay)).toObject(); }
-      catch (err) { console.warn('[Store] addLocalPayment DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localPayments = s.localPayments || [];
-    s.localPayments.unshift(pay);
-    saveFallbackStore();
-    return pay;
+  async addLocalPayment(pay, context) {
+    const id = pay.id;
+    return createRecord(LocalPayment, pay, context, () => ({
+      id: id || `pay_${randomUUID()}`
+    }), true);
   },
 
   async updateLocalPayment(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await LocalPayment.findOneAndUpdate(
-          toIdQuery(id), { $set: data }, { new: true, runValidators: false }
-        ).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateLocalPayment DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    const idx = (s.localPayments || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.localPayments[idx] = { ...s.localPayments[idx], ...data, id }; saveFallbackStore(); return s.localPayments[idx]; }
-    return data;
+    return updateRecord(LocalPayment, id, data);
   },
 
   async deleteLocalPayment(id) {
-    if (isDbActive()) {
-      try { await LocalPayment.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteLocalPayment DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localPayments = (s.localPayments || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+    await LocalPayment.findOneAndDelete(toIdQuery(id)); return true;
   },
 
   // ═══════════════ LOCAL PARTNERS ═══════════════
   async getLocalPartners() {
-    if (isDbActive()) {
-      try { return await LocalPartner.find().sort({ createdAt: 1 }).lean(); }
-      catch (err) { console.warn('[Store] getLocalPartners DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().localPartners || [];
+    return await LocalPartner.find().sort({ createdAt: 1 }).lean();
   },
 
-  async addLocalPartner(partner) {
-    if (!partner.id) partner.id = 'part_' + Date.now();
-    if (!partner.code) partner.code = `PTR-${Date.now().toString().slice(-4)}`;
-    if (isDbActive()) {
-      try { return (await LocalPartner.create(partner)).toObject(); }
-      catch (err) { console.warn('[Store] addLocalPartner DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localPartners = s.localPartners || [];
-    s.localPartners.unshift(partner);
-    saveFallbackStore();
-    return partner;
+  async addLocalPartner(partner, context) {
+    const id = partner.id;
+    return createRecord(LocalPartner, partnerFields(partner), context, () => ({
+      id: id || `part_${randomUUID()}`,
+      code: partner.code || `PTR-${randomUUID().slice(0, 8)}`
+    }));
   },
 
   async updateLocalPartner(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await LocalPartner.findOneAndUpdate(
-          toIdQuery(id), { $set: data }, { new: true, runValidators: false }
-        ).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateLocalPartner DB error:', err.message); throw err; }
+    if (['purchases', 'returns', 'payments'].some(key => Object.hasOwn(data, key)) && data.__v === undefined) {
+      fail(409, 'Refresh the partner before updating its ledger.');
     }
-    const s = loadFallbackStore();
-    const idx = (s.localPartners || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.localPartners[idx] = { ...s.localPartners[idx], ...data, id }; saveFallbackStore(); return s.localPartners[idx]; }
-    return data;
+    return updateRecord(LocalPartner, id, partnerFields(data));
   },
 
   async deleteLocalPartner(id) {
-    if (isDbActive()) {
-      try { await LocalPartner.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteLocalPartner DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localPartners = (s.localPartners || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+    await LocalPartner.findOneAndDelete(toIdQuery(id)); return true;
   },
 
   // ═══════════════ LOCAL EXPENSES ═══════════════
   async getLocalExpenses() {
-    if (isDbActive()) {
-      try { return await LocalExpense.find().sort({ createdAt: -1 }).lean(); }
-      catch (err) { console.warn('[Store] getLocalExpenses DB error:', err.message); throw err; }
-    }
-    return loadFallbackStore().localExpenses || [];
+    return await LocalExpense.find().sort({ createdAt: -1 }).lean();
   },
 
-  async addLocalExpense(exp) {
-    if (!exp.id) exp.id = 'e_' + Date.now();
-    if (isDbActive()) {
-      try { return (await LocalExpense.create(exp)).toObject(); }
-      catch (err) { console.warn('[Store] addLocalExpense DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localExpenses = s.localExpenses || [];
-    s.localExpenses.unshift(exp);
-    saveFallbackStore();
-    return exp;
+  async addLocalExpense(exp, context) {
+    const id = exp.id;
+    return createRecord(LocalExpense, exp, context, () => ({
+      id: id || `e_${randomUUID()}`
+    }), true);
   },
 
   async updateLocalExpense(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await LocalExpense.findOneAndUpdate(
-          toIdQuery(id), { $set: data }, { new: true, runValidators: false }
-        ).lean();
-        return updated;
-      } catch (err) { console.warn('[Store] updateLocalExpense DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    const idx = (s.localExpenses || []).findIndex(x => x.id === id || String(x._id) === String(id));
-    if (idx !== -1) { s.localExpenses[idx] = { ...s.localExpenses[idx], ...data, id }; saveFallbackStore(); return s.localExpenses[idx]; }
-    return data;
+    return updateRecord(LocalExpense, id, data);
   },
 
   async deleteLocalExpense(id) {
-    if (isDbActive()) {
-      try { await LocalExpense.findOneAndDelete(toIdQuery(id)); return true; }
-      catch (err) { console.warn('[Store] deleteLocalExpense DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    s.localExpenses = (s.localExpenses || []).filter(x => x.id !== id && String(x._id) !== String(id));
-    saveFallbackStore();
-    return true;
+    await LocalExpense.findOneAndDelete(toIdQuery(id)); return true;
   },
 
   // ═══════════════ LOCAL CONFIG ═══════════════
-  async getLocalConfig() {
-    if (isDbActive()) {
-      try {
-        let cfg = await LocalConfig.findOne().lean();
-        if (!cfg) cfg = (await LocalConfig.create(getEmptyFallbackStore().localConfig)).toObject();
-        return cfg;
-      } catch (err) { console.warn('[Store] getLocalConfig DB error:', err.message); }
-    }
-    return loadFallbackStore().localConfig;
+  async getLocalConfig(session) {
+    return (await LocalConfig.findOne().session(session || null).lean()) ?? LOCAL_CONFIG_DEFAULTS;
   },
 
-  async updateLocalConfig(data) {
-    if (isDbActive()) {
-      try {
-        return await LocalConfig.findOneAndUpdate(
-          {}, { $set: data }, { new: true, upsert: true, runValidators: false }
-        ).lean();
-      } catch (err) { console.warn('[Store] updateLocalConfig DB error:', err.message); throw err; }
+  async updateLocalConfig(data, session) {
+    const updates = cleanFields(data, ['activeMonth', 'allMonths', 'company', 'bank', 'alertSettings']);
+    const fields = {};
+    const months = updates.allMonths;
+    delete updates.allMonths;
+    if (months !== undefined && (!Array.isArray(months) || !months.every(month => typeof month === 'string' && month.trim()))) {
+      fail(400, 'Billing months must be non-empty strings.');
     }
-    const s = loadFallbackStore();
-    s.localConfig = { ...s.localConfig, ...data };
-    saveFallbackStore();
-    return s.localConfig;
+    for (const [key, value] of Object.entries(updates)) {
+      if (['company', 'bank', 'alertSettings'].includes(key)) {
+        const paths = Object.keys(LocalConfig.schema.paths).filter(path => path.startsWith(key + '.'));
+        for (const [field, part] of Object.entries(cleanFields(value, paths.map(path => path.split('.')[1])))) {
+          const path = `${key}.${field}`;
+          fields[path] = LocalConfig.schema.path(path).instance === 'Number'
+            ? numeric(part, field, { integer: true }) : part;
+        }
+      } else {
+        fields[key] = value;
+      }
+    }
+    const current = await LocalConfig.findOne().session(session || null).lean();
+    const filter = current ? { _id: current._id } : { key: 'local_config' };
+    const write = { $set: fields };
+    if (months?.length) write.$addToSet = { allMonths: { $each: months } };
+    return LocalConfig.findOneAndUpdate(filter, write,
+      { returnDocument: 'after', upsert: !current, runValidators: true, session }).lean();
   },
 
   // ═══════════════ ALERT LOGS ═══════════════
+  async getIntegrityEvents(limit = 100) {
+    return getAuditEvents(limit);
+  },
+
   async getAlertLogs(limit = 50) {
-    if (isDbActive()) {
-      try { return await AlertLog.find().sort({ sentAt: -1 }).limit(limit).lean(); }
-      catch (err) { console.warn('[Store] getAlertLogs DB error:', err.message); return []; }
-    }
-    return (loadFallbackStore().alertLogs || []).slice(0, limit);
+    return await AlertLog.find().sort({ sentAt: -1 }).limit(limit).lean();
   },
 
   async addAlertLog(log) {
-    if (isDbActive()) {
-      try { return (await AlertLog.create(log)).toObject(); }
-      catch (err) { console.warn('[Store] addAlertLog DB error:', err.message); }
-    }
-    const s = loadFallbackStore();
-    if (!s.alertLogs) s.alertLogs = [];
-    s.alertLogs.unshift(log);
-    saveFallbackStore();
-    return log;
+    return (await AlertLog.create(log)).toObject();
   },
 
   async getMachineOwnershipRules() {
@@ -746,173 +502,85 @@ const store = {
       return rules;
     };
 
-    if (isDbActive()) {
-      try {
-        const list = await ChinaShipment.find({ settlementMode: 'item_ownership' })
-          .select('id shipmentNo settlementMode items')
-          .lean();
-        return extractRules(list);
-      } catch (err) {
-        console.warn('[Store] getMachineOwnershipRules DB error:', err.message);
-        throw err;
-      }
-    }
-    return extractRules(loadFallbackStore().chinaShipments || []);
+    const list = await ChinaShipment.find({ settlementMode: 'item_ownership' })
+      .select('id shipmentNo settlementMode items')
+      .lean();
+    return extractRules(list);
   },
 
   // ═══════════════ CHINA IMPORT SHIPMENTS ═══════════════
   async getChinaShipments() {
-    if (isDbActive()) {
-      try {
-        const list = await ChinaShipment.find().sort({ createdAt: -1 }).lean();
-        return (list || []).map(s => ({
-          ...s,
-          financialSummary: calculateShipmentFinancialSummary(s)
-        }));
-      } catch (err) { console.warn('[Store] getChinaShipments DB error:', err.message); throw err; }
-    }
-    return (loadFallbackStore().chinaShipments || []).map(s => ({
-      ...s,
-      financialSummary: calculateShipmentFinancialSummary(s)
-    }));
+    return (await ChinaShipment.find().sort({ createdAt: -1 }).lean()).map(withSummary);
   },
 
   async getChinaShipment(id) {
-    if (isDbActive()) {
-      try {
-        let item = await ChinaShipment.findOne({ id }).lean();
-        if (!item) item = await ChinaShipment.findOne({ shipmentNo: id }).lean();
-        if (item) item.financialSummary = calculateShipmentFinancialSummary(item);
-        return item;
-      } catch (err) { console.warn('[Store] getChinaShipment DB error:', err.message); throw err; }
-    }
-    const storeData = loadFallbackStore();
-    const item = (storeData.chinaShipments || []).find(s => s.id === id || s.shipmentNo === id) || null;
-    if (item) return { ...item, financialSummary: calculateShipmentFinancialSummary(item) };
-    return null;
+    const shipment = await ChinaShipment.findOne(toIdQuery(id)).lean() ??
+      await ChinaShipment.findOne({ shipmentNo: id }).lean();
+    return withSummary(shipment);
   },
 
-  async addChinaShipment(data) {
-    if (!data.id) data.id = `CS-${Date.now().toString().slice(-6)}`;
-    if (isDbActive()) {
-      try {
-        const created = (await ChinaShipment.create(data)).toObject();
-        created.financialSummary = calculateShipmentFinancialSummary(created);
-        return created;
-      } catch (err) { console.warn('[Store] addChinaShipment DB error:', err.message); throw err; }
+  async addChinaShipment(data, context) {
+    const input = modelFields(ChinaShipment, data, [
+      'goodsReceipts', 'auditLogs', 'importMetadata', 'historicalReviewFlags',
+      'reportedSettlementSnapshot', 'historicalSourceWorkbook', 'isHistorical'
+    ]);
+    for (const field of ['partnerReceipts', 'supplierPayments', 'intermediaryAdvances', 'customsExpenses']) {
+      if (input[field] !== undefined && (!Array.isArray(input[field]) || input[field].length)) {
+        fail(400, 'Use the dedicated financial ledger routes after creating the shipment.');
+      }
     }
-    const s = loadFallbackStore();
-    if (!s.chinaShipments) s.chinaShipments = [];
-    s.chinaShipments.unshift(data);
-    saveFallbackStore();
-    return { ...data, financialSummary: calculateShipmentFinancialSummary(data) };
+    if (!Array.isArray(input.items) || !input.items.length) fail(400, 'Shipment items are required.');
+    const ids = new Set();
+    const itemModel = { schema: ChinaShipment.schema.path('items').schema };
+    input.items = input.items.map(raw => {
+      const item = modelFields(itemModel, raw, ['mappingStatus', 'conflictDetails', 'sourceWorksheet', 'sourceRow']);
+      if (!item.id || ids.has(item.id)) fail(400, 'Shipment items need distinct IDs.');
+      ids.add(item.id);
+      item.qtyOrdered = numeric(item.qtyOrdered, 'Ordered quantity', { min: 1, integer: true });
+      item.qtyShipped = numeric(item.qtyShipped ?? 0, 'Shipped quantity', { integer: true });
+      if (item.qtyShipped > item.qtyOrdered || (item.qtyReceived ?? 0) !== 0 ||
+          (item.stockIntakeStatus && item.stockIntakeStatus !== 'pending')) {
+        fail(400, 'Invalid initial shipment quantities or intake status.');
+      }
+      return { ...item, qtyReceived: 0, stockIntakeStatus: 'pending' };
+    });
+    const created = await runMutation('china-shipment:create', input, context, async session => {
+      const [shipment] = await ChinaShipment.create([{
+        ...input, status: input.status || 'draft', id: input.id || `CS-${randomUUID()}`
+      }], { session });
+      if (['received', 'closed'].includes(shipment.status)) fail(400, 'Record physical intake before closing a shipment.');
+      return shipment.toObject();
+    }, replayDocument(ChinaShipment));
+    return withSummary(created);
   },
 
-  async updateChinaShipment(id, data) {
-    if (isDbActive()) {
-      try {
-        const updated = await ChinaShipment.findOneAndUpdate(
-          toIdQuery(id), { $set: data }, { new: true, runValidators: false }
-        ).lean();
-        if (updated) updated.financialSummary = calculateShipmentFinancialSummary(updated);
-        return updated;
-      } catch (err) { console.warn('[Store] updateChinaShipment DB error:', err.message); throw err; }
+  async updateChinaShipment(id, data, version, session) {
+    const filter = toIdQuery(id);
+    if (version !== undefined) {
+      filter.$and = [{ $or: version === 0 ? [{ __v: 0 }, { __v: { $exists: false } }] : [{ __v: version }] }];
     }
-    const s = loadFallbackStore();
-    if (!s.chinaShipments) s.chinaShipments = [];
-    const idx = s.chinaShipments.findIndex(item => item.id === id || String(item._id) === String(id));
-    if (idx !== -1) {
-      s.chinaShipments[idx] = { ...s.chinaShipments[idx], ...data };
-      saveFallbackStore();
-      return { ...s.chinaShipments[idx], financialSummary: calculateShipmentFinancialSummary(s.chinaShipments[idx]) };
-    }
-    return null;
+    const updated = await ChinaShipment.findOneAndUpdate(filter,
+      { $set: data, $inc: { __v: 1 } }, { returnDocument: 'after', runValidators: true, session }).lean();
+    if (!updated) fail(version === undefined ? 404 : 409, 'Shipment changed or was removed. Refresh it before retrying.');
+    return withSummary(updated);
   },
 
   async deleteChinaShipment(id) {
-    if (isDbActive()) {
-      try { await ChinaShipment.deleteOne(toIdQuery(id)); return { success: true, id }; }
-      catch (err) { console.warn('[Store] deleteChinaShipment DB error:', err.message); throw err; }
-    }
-    const s = loadFallbackStore();
-    if (s.chinaShipments) {
-      s.chinaShipments = s.chinaShipments.filter(item => item.id !== id && String(item._id) !== String(id));
-      saveFallbackStore();
-    }
-    return { success: true, id };
+    return transaction(async session => {
+      const shipment = await ChinaShipment.findOne(toIdQuery(id)).session(session).lean();
+      if (!shipment) return { success: true, id };
+      const ledgers = ['goodsReceipts', 'partnerReceipts', 'supplierPayments', 'intermediaryAdvances', 'customsExpenses'];
+      if (ledgers.some(key => shipment[key]?.length) || shipment.items?.some(item => item.qtyReceived > 0) ||
+          shipment.isHistorical || shipment.importMetadata?.workbookChecksum) {
+        fail(409, 'Shipments with receipt, financial or historical records cannot be deleted.');
+      }
+      await ChinaShipment.deleteOne({ _id: shipment._id }, { session });
+      return { success: true, id };
+    });
   },
 
-  async receiveChinaShipmentStock(shipmentId, receiptPayload) {
-    const shipment = await this.getChinaShipment(shipmentId);
-    if (!shipment) throw new Error('Shipment not found');
+  receiveChinaShipmentStock
 
-    const receivedItems = receiptPayload.items || [];
-    const updatedShipmentItems = (shipment.items || []).map(item => {
-      const rec = receivedItems.find(r => r.sku === item.sku || r.id === item.id);
-      if (rec) {
-        const newQtyReceived = (item.qtyReceived || 0) + (Number(rec.qtyReceived) || 0);
-        return {
-          ...item,
-          qtyReceived: newQtyReceived,
-          stockIntakeStatus: newQtyReceived >= item.qtyOrdered ? 'received' : 'partially_received'
-        };
-      }
-      return item;
-    });
-
-    for (const rec of receivedItems) {
-      const qtyToAdd = Number(rec.qtyReceived) || 0;
-      if (qtyToAdd <= 0) continue;
-      const targetSku = rec.sku || rec.globalMachineId;
-      if (targetSku) {
-        const globalMachines = await this.getGlobalMachines();
-        const existingGlobalMachine = globalMachines.find(m => m.id === targetSku || m.model === rec.model);
-        if (existingGlobalMachine) {
-          const newStock = (existingGlobalMachine.initialStock || 0) + qtyToAdd;
-          await this.updateGlobalMachine(existingGlobalMachine.id, { initialStock: newStock });
-        } else {
-          await this.addGlobalMachine({
-            id: targetSku,
-            brand: rec.brand || 'JUKI',
-            model: rec.model,
-            name: rec.name || rec.model,
-            unit: rec.unit || 'SETS',
-            initialStock: qtyToAdd,
-            usdPrice: rec.unitFobUsd || 0,
-            taxLKR: 5000,
-            wholesalePrice: Math.round((rec.unitFobUsd || 100) * 330 * 1.15),
-            retailPrice: Math.round((rec.unitFobUsd || 100) * 330 * 1.25)
-          });
-        }
-      }
-    }
-
-    const goodsReceipt = {
-      id: `GR-${Date.now().toString().slice(-6)}`,
-      receiptDate: receiptPayload.receiptDate || new Date().toISOString().slice(0, 10),
-      receivedBy: receiptPayload.receivedBy || 'Yard Operations',
-      warehouseLocation: receiptPayload.warehouseLocation || 'Kosgama Central Machinery Fleet Yard',
-      totalUnitsReceived: receivedItems.reduce((sum, r) => sum + (Number(r.qtyReceived) || 0), 0),
-      itemsReceived: receivedItems,
-      intakeConfirmed: true,
-      notes: receiptPayload.notes || 'Physical stock received and synced to Global Machinery Warehouse'
-    };
-
-    const newAuditLog = {
-      id: `LOG-${Date.now().toString().slice(-6)}`,
-      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-      action: 'Goods Receipt & Stock Intake',
-      user: receiptPayload.receivedBy || 'Admin',
-      details: `Received ${goodsReceipt.totalUnitsReceived} units into Global Warehouse`
-    };
-
-    return await this.updateChinaShipment(shipmentId, {
-      items: updatedShipmentItems,
-      status: 'received',
-      goodsReceipts: [...(shipment.goodsReceipts || []), goodsReceipt],
-      auditLogs: [...(shipment.auditLogs || []), newAuditLog]
-    });
-  }
 };
 
 module.exports = store;

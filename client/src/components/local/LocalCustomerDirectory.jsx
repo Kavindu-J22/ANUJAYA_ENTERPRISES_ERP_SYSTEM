@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   Users, 
   Search, 
@@ -556,6 +556,7 @@ export function LocalCustomerDirectory({
   allMonths,
   onSwitchMonth,
   onAssignMachine,
+  readOnly,
   onUpdateRental,
   onDeleteRental,
   onOpenNewCustomer,
@@ -648,9 +649,13 @@ export function LocalCustomerDirectory({
     setNewSerialNo('');
   };
 
-  const handleConfirmAssign = (e) => {
+  const [assigning, setAssigning] = useState(false);
+  const assignmentId = useRef(null);
+
+  const handleConfirmAssign = async (e) => {
     e.preventDefault();
-    if (!assigningCustomer) return;
+    if (!assigningCustomer || assigning || readOnly) return;
+    assignmentId.current ||= crypto.randomUUID();
 
     if (assignSourceMode === 'PARTNER') {
       if (!selectedPartnerId) {
@@ -685,7 +690,8 @@ export function LocalCustomerDirectory({
       const fullModel = partnerBrand.trim() ? `${partnerBrand.trim()} ${partnerModel.trim()}` : partnerModel.trim();
 
       const newRental = {
-        machineId: "m_prt_" + Date.now(),
+        machineId: `m_prt_${assignmentId.current}`,
+        inventorySource: 'EXTERNAL',
         isPartnerMachine: true,
         partnerId: partnerObj.id || partnerObj._id,
         partnerName: partnerObj.name || partnerObj.companyName,
@@ -704,9 +710,10 @@ export function LocalCustomerDirectory({
         status: 'Active'
       };
 
-      if (onAssignMachine) {
-        onAssignMachine(assigningCustomer.id, newRental);
-      }
+      setAssigning(true);
+      const committed = await onAssignMachine?.(assigningCustomer.id, newRental);
+      setAssigning(false);
+      if (!committed) return;
       setAssigningCustomer(null);
       setSelectedPartnerId('');
       setNewSerialNo('');
@@ -723,11 +730,13 @@ export function LocalCustomerDirectory({
       return;
     }
     const newRental = {
-      machineId: "m_" + Date.now(),
+      machineId: `m_${assignmentId.current}`,
+      yardMachineId: selectedYardMachine.id,
+      inventorySource: 'YARD',
       machineCode: selectedYardMachine.machineCode,
       model: `${selectedYardMachine.brand} ${selectedYardMachine.model}`,
       serialNumber: newSerialNo.trim(),
-      rentRate: parseFloat(newRentRate) || selectedYardMachine.standardMonthlyRent || 0,
+      rentRate: Number(newRentRate === '' ? selectedYardMachine.standardMonthlyRent ?? 0 : newRentRate),
       accessories: newAccessories || selectedYardMachine.accessories || 'Complete Set',
       startDate: newStartDate || new Date().toISOString().slice(0, 10),
       isProratedFirstMonth: newProrated,
@@ -735,9 +744,10 @@ export function LocalCustomerDirectory({
       deliveredDate: '',
       status: 'Active'
     };
-    if (onAssignMachine) {
-      onAssignMachine(assigningCustomer.id, newRental);
-    }
+    setAssigning(true);
+    const committed = await onAssignMachine?.(assigningCustomer.id, newRental);
+    setAssigning(false);
+    if (!committed) return;
     setAssigningCustomer(null);
     setSelectedYardMachineId('');
     setNewSerialNo('');
@@ -1071,6 +1081,7 @@ export function LocalCustomerDirectory({
                     </span>
                     <button
                       onClick={() => {
+                        assignmentId.current = null;
                         setAssigningCustomer(customer);
                         setAssignSourceMode('YARD');
                         setSelectedYardMachineId('');
@@ -2061,11 +2072,9 @@ export function LocalCustomerDirectory({
                 </button>
                 <button
                   type="submit"
-                  disabled={
-                    assignSourceMode === 'YARD'
-                      ? (!selectedYardMachineId || !newSerialNo.trim())
-                      : (!selectedPartnerId || !partnerModel.trim() || !newSerialNo.trim() || !newRentRate || !partnerRentRate)
-                  }
+                  disabled={readOnly || assigning || (assignSourceMode === 'YARD'
+                    ? !selectedYardMachineId || !newSerialNo.trim()
+                    : !selectedPartnerId || !partnerModel.trim() || !newSerialNo.trim() || !newRentRate || !partnerRentRate)}
                   className={`px-5 py-2 text-white rounded-xl font-bold transition flex items-center gap-2 shadow-lg disabled:opacity-40 disabled:cursor-not-allowed ${
                     assignSourceMode === 'PARTNER'
                       ? 'bg-gradient-to-r from-amber-600 to-emerald-600 hover:from-amber-500 hover:to-emerald-500'

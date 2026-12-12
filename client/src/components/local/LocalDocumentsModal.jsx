@@ -15,13 +15,16 @@ import {
   getProrationDetails
 } from './LocalCustomerDirectory';
 
-export function LocalDocumentsModal({
+export function LocalDocumentsModal(props) {
+  return props.docData ? <LocalDocumentsModalContent {...props} /> : null;
+}
+
+function LocalDocumentsModalContent({
   docData,
   companyInfo,
   bankInfo,
   onClose
 }) {
-  if (!docData) return null;
 
   const [docLang, setDocLang] = useState('en'); // 'en' or 'si'
   const [isEditingAgreement, setIsEditingAgreement] = useState(false);

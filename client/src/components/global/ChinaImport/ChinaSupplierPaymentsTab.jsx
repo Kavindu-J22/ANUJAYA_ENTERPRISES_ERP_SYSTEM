@@ -11,8 +11,11 @@ import {
 } from 'lucide-react';
 import { formatLKR } from '../../../utils/formatters';
 
-export function ChinaSupplierPaymentsTab({ shipment, onOpenSupplierPaymentModal, onEditSupplierPayment, onDeleteSupplierPayment }) {
-  if (!shipment) return null;
+export function ChinaSupplierPaymentsTab(props) {
+  return props.shipment ? <ChinaSupplierPaymentsTabContent {...props} /> : null;
+}
+
+function ChinaSupplierPaymentsTabContent({ shipment, onOpenSupplierPaymentModal, onEditSupplierPayment, onDeleteSupplierPayment }) {
 
   const [searchTerm, setSearchTerm] = useState('');
   const payments = shipment.supplierPayments || [];

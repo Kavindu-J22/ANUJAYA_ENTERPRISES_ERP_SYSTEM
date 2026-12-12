@@ -8,7 +8,7 @@ export function RecordCustomsExpenseModal({ shipment, isOpen, onClose, onSave, e
       category: editingRecord.category || 'Customs Duty & CESS',
       description: editingRecord.description || '',
       estimatedLkr: String(editingRecord.estimatedLkr || ''),
-      actualLkr: String(editingRecord.actualLkr || ''),
+      actualLkr: String(editingRecord.actualLkr ?? ''),
       paymentDate: editingRecord.paymentDate || new Date().toISOString().slice(0, 10),
       paidBy: editingRecord.paidBy || 'Our Company',
       reference: editingRecord.reference || '',

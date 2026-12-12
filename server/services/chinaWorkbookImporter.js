@@ -1,3 +1,4 @@
+const { randomUUID } = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -42,8 +43,7 @@ function diceSimilarity(a, b) {
 }
 
 /**
- * Safely match an Excel SKU row against existing GlobalMachine catalog by model & brand similarity
- * (never blindly matching by SKU alone when model descriptions conflict).
+ * Match workbook items by exact normalized catalog identity.
  */
 function matchGlobalMachine(rowItem, globalMachines = []) {
   if (!globalMachines.length) {
@@ -55,37 +55,22 @@ function matchGlobalMachine(rowItem, globalMachines = []) {
     };
   }
 
-  let best = null;
-  let bestScore = -1;
-
-  for (const gm of globalMachines) {
-    const modelScore = diceSimilarity(rowItem.model, gm.model);
-    const nameScore = diceSimilarity(rowItem.model, gm.name);
-    const maxTextScore = Math.max(modelScore, nameScore * 0.9);
-    const brandMatch =
-      rowItem.brand && gm.brand && normalizeToken(rowItem.brand) === normalizeToken(gm.brand)
-        ? 0.08
-        : 0;
-    const skuMatch = rowItem.sourceSku === gm.id ? 0.05 : 0;
-    const stockMatch = Number(rowItem.qtyOrdered) === Number(gm.initialStock) ? 0.03 : 0;
-    const totalScore = maxTextScore + brandMatch + skuMatch + stockMatch;
-
-    if (totalScore > bestScore) {
-      bestScore = totalScore;
-      best = { gm, modelScore, totalScore };
-    }
-  }
-
-  if (!best || best.modelScore < 0.55) {
+  const model = normalizeToken(rowItem.model);
+  const brand = normalizeToken(rowItem.brand);
+  const candidates = globalMachines.filter(machine =>
+    [machine.model, machine.name].some(value => model && normalizeToken(value) === model) &&
+    (!brand || brand === normalizeToken(machine.brand)));
+  const exactSku = candidates.find(machine => rowItem.sourceSku === machine.id);
+  const gm = exactSku || (candidates.length === 1 ? candidates[0] : null);
+  if (!gm) {
     return {
       globalMachineId: '',
       mappingStatus: 'unmapped',
-      conflictDetails: `No confident model match in GlobalMachine for ${rowItem.sourceSku} (${rowItem.brand || 'Unbranded'} ${rowItem.model}).`,
+      conflictDetails: 'No unique exact catalog identity. Verify the link before stock intake.',
       conflicts: ['UNMAPPED_MODEL']
     };
   }
 
-  const { gm } = best;
   const conflicts = [];
   if (rowItem.sourceSku !== gm.id) {
     conflicts.push(`SKU_REMAP:${rowItem.sourceSku}->${gm.id}`);
@@ -99,9 +84,6 @@ function matchGlobalMachine(rowItem, globalMachines = []) {
   }
   if (Number(gm.taxLKR) !== Number(rowItem.taxPerUnitLkr)) {
     conflicts.push(`TAX_DIFF:Excel=${rowItem.taxPerUnitLkr},GlobalMachine=${gm.taxLKR}`);
-  }
-  if (Number(gm.initialStock) !== Number(rowItem.qtyOrdered)) {
-    conflicts.push(`STOCK_DIFF:Excel=${rowItem.qtyOrdered},GlobalMachine=${gm.initialStock}`);
   }
 
   let mappingStatus = 'exact_match';
@@ -402,6 +384,13 @@ function parseAndValidateChinaWorkbook(filePath, globalMachines = []) {
  * merging idempotently with any existing shipment record so verified ledger entries are preserved.
  */
 function buildShipmentDocument(parsed, existingShipment = null, options = {}) {
+  if (existingShipment) {
+    if (existingShipment.importMetadata?.workbookChecksum !== parsed.workbookChecksum) {
+      throw new Error('Workbook conflicts with an existing shipment. Review the source evidence before preparing a correction.');
+    }
+    return { ...existingShipment, financialSummary: calculateShipmentFinancialSummary(existingShipment) };
+  }
+
   const {
     shipmentNo = DEFAULT_SHIPMENT_NO,
     importedBy = 'System Importer'
@@ -410,46 +399,28 @@ function buildShipmentDocument(parsed, existingShipment = null, options = {}) {
   const r = parsed.reconciliation;
   const nowIso = new Date().toISOString();
 
-  // Preserve resolved review flag states on re-import
-  const existingFlagStatusMap = new Map(
-    (existingShipment?.historicalReviewFlags || []).map(f => [f.recordId, f.status])
-  );
-  const mergedFlags = parsed.reviewFlags.map(f => ({
-    ...f,
-    status: existingFlagStatusMap.get(f.recordId) || f.status
-  }));
-
-  // Preserve verified post-import ledger arrays if shipment already existed
-  const partnerReceipts = existingShipment?.partnerReceipts || [];
-  const intermediaryAdvances = existingShipment?.intermediaryAdvances || [];
-  const supplierPayments = existingShipment?.supplierPayments || [];
-  const customsExpenses = existingShipment?.customsExpenses || [];
-  const goodsReceipts = existingShipment?.goodsReceipts || [];
-  const existingAuditLogs = existingShipment?.auditLogs || [];
-  const intermediaries = existingShipment?.intermediaries?.length
-    ? existingShipment.intermediaries
-    : [
-        { id: 'INT-01', name: 'Ashen', country: 'China / Sri Lanka', operatingCurrency: 'RMB', notes: 'China supplier remittance channel' },
-        { id: 'INT-02', name: 'Friend 2 (Korea / Dubai)', country: 'Korea / Dubai Route', operatingCurrency: 'RMB', notes: 'Overseas remittance intermediary' },
-        { id: 'INT-03', name: 'Direct Bank TT (Sri Lanka)', country: 'Sri Lanka to China', operatingCurrency: 'USD', notes: 'Direct bank telegraphic transfer' }
-      ];
+  const intermediaries = [
+    { id: 'INT-01', name: 'Ashen', country: 'China / Sri Lanka', operatingCurrency: 'RMB', notes: 'China supplier remittance channel' },
+    { id: 'INT-02', name: 'Friend 2 (Korea / Dubai)', country: 'Korea / Dubai Route', operatingCurrency: 'RMB', notes: 'Overseas remittance intermediary' },
+    { id: 'INT-03', name: 'Direct Bank TT (Sri Lanka)', country: 'Sri Lanka to China', operatingCurrency: 'USD', notes: 'Direct bank telegraphic transfer' }
+  ];
 
   const payload = {
-    id: existingShipment?.id || AUTHORITATIVE_SHIPMENT_ID,
-    shipmentNo: existingShipment?.shipmentNo || shipmentNo,
-    supplierName: existingShipment?.supplierName || 'China Industrial Sewing Machinery Export Consortium',
+    id: AUTHORITATIVE_SHIPMENT_ID,
+    shipmentNo: shipmentNo,
+    supplierName: 'China Industrial Sewing Machinery Export Consortium',
     supplierCountry: 'China',
-    invoiceNo: existingShipment?.invoiceNo || `INV-CN-${DEFAULT_SHIPMENT_NO}`,
-    purchaseReference: existingShipment?.purchaseReference || 'PO-CHINA-SETTLEMENT-V2',
-    shipmentDate: existingShipment?.shipmentDate || '2025-10-06',
-    estimatedArrivalDate: existingShipment?.estimatedArrivalDate || '2025-11-15',
-    actualArrivalDate: existingShipment?.actualArrivalDate || '',
-    origin: existingShipment?.origin || 'Ningbo / Taizhou Port, China',
-    destination: existingShipment?.destination || 'Colombo Port / Kosgama Central Yard, Sri Lanka',
-    shippingCarrier: existingShipment?.shippingCarrier || 'Maersk / CMA CGM',
-    containerNo: existingShipment?.containerNo || '',
-    blNumber: existingShipment?.blNumber || '',
-    status: existingShipment?.status || 'in_transit',
+    invoiceNo: `INV-CN-${DEFAULT_SHIPMENT_NO}`,
+    purchaseReference: 'PO-CHINA-SETTLEMENT-V2',
+    shipmentDate: '2025-10-06',
+    estimatedArrivalDate: '2025-11-15',
+    actualArrivalDate: '',
+    origin: 'Ningbo / Taizhou Port, China',
+    destination: 'Colombo Port / Kosgama Central Yard, Sri Lanka',
+    shippingCarrier: 'Maersk / CMA CGM',
+    containerNo: '',
+    blNumber: '',
+    status: 'in_transit',
     settlementMode: 'item_ownership',
     totalUnits: r.totalUnits,
     fobUsd: r.totalFobUsd,
@@ -496,12 +467,12 @@ function buildShipmentDocument(parsed, existingShipment = null, options = {}) {
         notes: '50% cost & profit on M-01..M-24 shared machines; 0% on M-25..M-30 Global Exclusive.'
       }
     ],
-    partnerReceipts,
+    partnerReceipts: [],
     intermediaries,
-    intermediaryAdvances,
-    supplierPayments,
-    customsExpenses,
-    goodsReceipts,
+    intermediaryAdvances: [],
+    supplierPayments: [],
+    customsExpenses: [],
+    goodsReceipts: [],
     isHistorical: true,
     historicalSourceWorkbook: parsed.sourceFileName,
     importMetadata: {
@@ -514,14 +485,13 @@ function buildShipmentDocument(parsed, existingShipment = null, options = {}) {
       dryRunVerified: true,
       externalLinkWarnings: parsed.externalLinkWarnings
     },
-    historicalReviewFlags: mergedFlags,
-    notes: existingShipment?.notes || 'Imported from China_Shipment_Partnership_Settlement_v2 workbook with item-level ownership (24 Shared / 6 Global Exclusive) and verified supplier reconciliation.',
+    historicalReviewFlags: parsed.reviewFlags,
+    notes: 'Imported from China_Shipment_Partnership_Settlement_v2 workbook with item-level ownership (24 Shared / 6 Global Exclusive) and verified supplier reconciliation.',
     auditLogs: [
-      ...existingAuditLogs,
       {
-        id: `LOG-${Date.now().toString().slice(-6)}`,
+        id: randomUUID(),
         timestamp: nowIso.replace('T', ' ').slice(0, 19),
-        action: existingShipment ? 'Workbook Reconciliation Sync' : 'Workbook Authoritative Import',
+        action: 'Workbook Historical Import',
         user: importedBy,
         details: `${r.totalSkuCount} SKUs (${r.totalUnits} units), Supplier Cost ${r.totalSupplierCostLkr.toLocaleString('en-US', { minimumFractionDigits: 2 })} LKR, Reported Paid ${r.reportedTotalPaidLkr.toLocaleString('en-US', { minimumFractionDigits: 2 })} LKR`
       }

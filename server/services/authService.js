@@ -1,3 +1,4 @@
+const { isDatabaseError, databaseUnavailable } = require('../config/db');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
@@ -89,7 +90,7 @@ async function initializeAdminAuth() {
           passwordChangedAt: null
         }
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
 
     console.log('[Auth] Initialized Admin password hash in MongoDB from ADMIN_INITIAL_PASSWORD.');
@@ -222,7 +223,8 @@ async function authenticatePartner(pin, portalPath) {
     };
   }
 
-  const partnerPin = process.env.PARTNER_ACCESS_PIN || '1234';
+  const partnerPin = process.env.PARTNER_ACCESS_PIN;
+  if (!partnerPin) return { ok: false, status: 503, message: 'Partner access is not configured.' };
   if (typeof pin !== 'string' || pin !== partnerPin) {
     return {
       ok: false,
@@ -231,7 +233,7 @@ async function authenticatePartner(pin, portalPath) {
     };
   }
 
-  const adminAuth = await getAdminAuthRecord().catch(() => null);
+  const adminAuth = await getAdminAuthRecord();
   const secret = resolveSigningSecret(adminAuth);
   const title = 'Consortium Partner (Global Enterprises)';
   const token = signAuthToken(
@@ -295,8 +297,8 @@ async function changeAdminPassword({ currentPassword, newPassword, confirmPasswo
 
   const newHash = await bcrypt.hash(newPassword, BCRYPT_COST);
 
-  await AdminAuth.findOneAndUpdate(
-    { key: 'admin_auth' },
+  const changed = await AdminAuth.findOneAndUpdate(
+    { key: 'admin_auth', passwordHash: adminAuth.passwordHash },
     {
       $set: {
         passwordHash: newHash,
@@ -304,9 +306,10 @@ async function changeAdminPassword({ currentPassword, newPassword, confirmPasswo
       },
       $inc: { tokenVersion: 1 }
     },
-    { new: true }
+    { returnDocument: 'after' }
   );
 
+  if (!changed) return { ok: false, status: 409, message: 'The password changed in another session.' };
   return {
     ok: true,
     status: 200,
@@ -364,6 +367,7 @@ async function requireAuth(req, res, next) {
     };
     return next();
   } catch (err) {
+    if (isDatabaseError(err)) return res.status(503).json({ success: false, message: databaseUnavailable().message });
     return res.status(401).json({ success: false, message: SESSION_IDLE_OR_INVALID_MSG });
   }
 }

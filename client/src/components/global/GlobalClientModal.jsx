@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { X, Building2, Save, AlertCircle, Phone, Mail, MapPin, FileText, DollarSign, ShieldCheck } from 'lucide-react';
 
-export function GlobalClientModal({
+export function GlobalClientModal(props) {
+  return props.isOpen ? <GlobalClientModalContent {...props} /> : null;
+}
+
+function GlobalClientModalContent({
   isOpen,
   mode = 'ADD', // 'ADD' or 'EDIT'
   client = null,
@@ -9,7 +13,6 @@ export function GlobalClientModal({
   onClose,
   onSave
 }) {
-  if (!isOpen) return null;
 
   const effectiveMode = client?.id ? 'EDIT' : mode;
 

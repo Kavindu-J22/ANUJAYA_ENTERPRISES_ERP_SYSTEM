@@ -1,143 +1,95 @@
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash, randomUUID } = require('node:crypto');
+const { parseArgs } = require('node:util');
 const mongoose = require('mongoose');
-require('dotenv').config({ path: path.join(__dirname, '../.env') });
-
-const { connectDB, isMongoConnected } = require('../config/db');
+const { connectDB } = require('../config/db');
+const { transaction } = require('../services/integrity');
 const ChinaShipment = require('../models/ChinaShipment');
 const GlobalMachine = require('../models/GlobalMachine');
 const {
-  AUTHORITATIVE_SHIPMENT_ID,
-  DEFAULT_SHIPMENT_NO,
-  parseAndValidateChinaWorkbook,
-  buildShipmentDocument
+  AUTHORITATIVE_SHIPMENT_ID, DEFAULT_SHIPMENT_NO, parseAndValidateChinaWorkbook, buildShipmentDocument
 } = require('../services/chinaWorkbookImporter');
 
-function parseCliArgs(argv) {
-  const args = {
-    file: '',
-    dryRun: false,
-    shipmentNo: DEFAULT_SHIPMENT_NO,
-    backupDir: '',
-    importedBy: 'CLI Importer'
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === '--file' && argv[i + 1]) {
-      args.file = argv[i + 1];
-      i += 1;
-    } else if (token === '--dry-run') {
-      args.dryRun = true;
-    } else if (token === '--shipment-no' && argv[i + 1]) {
-      args.shipmentNo = argv[i + 1];
-      i += 1;
-    } else if (token === '--backup-dir' && argv[i + 1]) {
-      args.backupDir = argv[i + 1];
-      i += 1;
-    } else if (token === '--imported-by' && argv[i + 1]) {
-      args.importedBy = argv[i + 1];
-      i += 1;
+async function main() {
+  const { values: args } = parseArgs({
+    options: {
+      file: { type: 'string' },
+      'dry-run': { type: 'boolean' },
+      apply: { type: 'boolean' },
+      'confirm-approval': { type: 'boolean' },
+      'backup-archive': { type: 'string' },
+      'backup-sha256': { type: 'string' },
+      'shipment-no': { type: 'string', default: DEFAULT_SHIPMENT_NO },
+      'imported-by': { type: 'string', default: 'CLI Importer' },
+      'compare-database': { type: 'boolean' }
     }
+  });
+  if (!args.file || (args.apply && args['dry-run'])) {
+    throw new Error('Provide --file and choose either the default dry-run or --apply.');
   }
-  return args;
-}
-
-async function runCli() {
-  const args = parseCliArgs(process.argv.slice(2));
-  if (!args.file) {
-    console.error('Usage: node server/scripts/importChinaShipmentSettlement.js --file "<path-to-xlsx>" [--dry-run] [--backup-dir "<dir>"]');
-    process.exit(1);
-  }
-
-  const resolvedFile = path.resolve(args.file);
-  if (!fs.existsSync(resolvedFile)) {
-    console.error(`Workbook file not found: ${resolvedFile}`);
-    process.exit(1);
+  if (args.apply) {
+    if (!args['confirm-approval'] || !args['backup-archive'] || !/^[a-f0-9]{64}$/i.test(args['backup-sha256'] || '')) {
+      throw new Error('Apply requires explicit approval, the verified pre-import backup archive and its SHA-256 checksum.');
+    }
+    const stat = fs.statSync(args['backup-archive']);
+    if (!stat.isFile() || !stat.size) throw new Error('The pre-import backup archive is missing or empty.');
+    const hash = createHash('sha256');
+    for await (const chunk of fs.createReadStream(args['backup-archive'])) hash.update(chunk);
+    if (hash.digest('hex') !== args['backup-sha256'].toLowerCase()) throw new Error('The backup checksum does not match.');
   }
 
-  // Authoritative MongoDB connection required — fail closed if DB unavailable
-  await connectDB();
-  if (!isMongoConnected() || mongoose.connection.readyState !== 1) {
-    console.error('FATAL: Authoritative MongoDB connection failed. Refusing silent local fallback.');
-    process.exit(2);
-  }
-
+  const compare = args.apply || args['compare-database'];
+  if (compare && !await connectDB()) throw new Error('Authoritative MongoDB connection unavailable.');
   try {
-    const globalMachines = await GlobalMachine.find().lean();
-    const existingShipment = await ChinaShipment.findOne({
-      $or: [
-        { id: AUTHORITATIVE_SHIPMENT_ID },
-        { shipmentNo: args.shipmentNo },
-        { 'importMetadata.sourceFileName': path.basename(resolvedFile) }
-      ]
-    }).lean();
+    const file = path.resolve(args.file);
+    const machines = compare ? await GlobalMachine.find().lean() : [];
+    const parsed = parseAndValidateChinaWorkbook(file, machines);
+    const match = { $or: [
+      { id: AUTHORITATIVE_SHIPMENT_ID },
+      { shipmentNo: args['shipment-no'] },
+      { 'importMetadata.workbookChecksum': parsed.workbookChecksum }
+    ] };
+    const inspect = async session => {
+      const matches = compare ? await ChinaShipment.find(match).limit(2).session(session || null).lean() : [];
+      if (matches.length > 1) throw new Error('Conflicting shipment identifiers. Review both records before import.');
+      return matches[0] || null;
+    };
+    const existing = await inspect();
+    const options = { shipmentNo: args['shipment-no'], importedBy: args['imported-by'] };
+    const doc = buildShipmentDocument(parsed, existing, options);
+    console.log(JSON.stringify({
+      mode: args.apply ? 'apply' : 'dry-run',
+      checksum: parsed.workbookChecksum,
+      shipmentId: doc.id,
+      proposedAction: existing ? 'unchanged' : compare ? 'create historical shipment' : 'verify workbook only',
+      items: doc.items.length,
+      units: parsed.reconciliation.totalUnits,
+      reviewFlags: doc.historicalReviewFlags?.length ?? 0
+    }, null, 2));
+    if (!args.apply || existing) return;
 
-    const parsed = parseAndValidateChinaWorkbook(resolvedFile, globalMachines);
-    const docToPersist = buildShipmentDocument(parsed, existingShipment, {
-      shipmentNo: args.shipmentNo,
-      importedBy: args.importedBy
+    const shipmentObjectId = new mongoose.Types.ObjectId(createHash('sha256').update(doc.id).digest('hex').slice(0, 24));
+    await transaction(async session => {
+      const matchingShipment = await inspect(session);
+      if (matchingShipment) {
+        buildShipmentDocument(parsed, matchingShipment, options);
+        return;
+      }
+      const { financialSummary, ...record } = doc;
+      await ChinaShipment.create([{ ...record, _id: shipmentObjectId }], { session });
+      await mongoose.connection.collection('integrityrecords').insertOne({
+        _id: randomUUID(), kind: 'china.historical-import', actor: args['imported-by'],
+        movement: { shipmentId: doc.id, checksum: parsed.workbookChecksum }, at: new Date()
+      }, { session });
     });
-
-    const summary = docToPersist.financialSummary;
-    console.log('=== CHINA WORKBOOK RECONCILIATION SUMMARY ===');
-    console.log(`Source Workbook   : ${parsed.sourceFileName}`);
-    console.log(`SHA-256 Checksum  : ${parsed.workbookChecksum}`);
-    console.log(`Mode              : ${args.dryRun ? 'DRY RUN (No DB Writes)' : 'LIVE MONGODB IMPORT'}`);
-    console.log(`Existing Shipment : ${existingShipment ? `${existingShipment.id} (${existingShipment.shipmentNo})` : 'None (creating new authoritative shipment)'}`);
-    console.log(`SKUs / Units      : ${summary.totalSkuCount} SKUs / ${summary.totalUnits} units`);
-    console.log(`Shared            : ${summary.sharedSkuCount} SKUs / ${summary.sharedUnits} units / ${summary.sharedSupplierCostLkr.toFixed(2)} LKR`);
-    console.log(`Global Exclusive  : ${summary.globalExclusiveSkuCount} SKUs / ${summary.globalExclusiveUnits} units / ${summary.globalExclusiveSupplierCostLkr.toFixed(2)} LKR`);
-    console.log(`Total FOB USD     : ${summary.totalListedFobUsd.toFixed(2)} USD @ ${summary.budgetUsdRate.toFixed(2)} LKR/USD`);
-    console.log(`Source Adjustment : +${summary.sourceCostAdjustmentLkr.toFixed(2)} LKR`);
-    console.log(`Total Supplier    : ${summary.totalSupplierCostLkr.toFixed(2)} LKR`);
-    console.log(`Estimated Tax     : ${summary.estimatedTaxTotalLkr.toFixed(2)} LKR`);
-    console.log(`Estimated Landed  : ${summary.estimatedLandedCostTotalLkr.toFixed(2)} LKR`);
-    console.log(`Anujaya Share/Paid: ${summary.anujayaPayableShareLkr.toFixed(2)} / ${summary.anujayaPaidSoFarLkr.toFixed(2)} (Rem: ${summary.anujayaRemainingDueLkr.toFixed(2)})`);
-    console.log(`Global Share/Paid : ${summary.globalPayableShareLkr.toFixed(2)} / ${summary.globalPaidSoFarLkr.toFixed(2)} (Rem: ${summary.globalRemainingDueLkr.toFixed(2)}, ${summary.globalProgressPct}%)`);
-    console.log(`Priority 1 Excl   : ${summary.globalPriorityAllocation.exclusivePaidLkr.toFixed(2)} / ${summary.globalPriorityAllocation.exclusivePayableLkr.toFixed(2)} (Rem: ${summary.globalPriorityAllocation.exclusiveRemainingLkr.toFixed(2)})`);
-    console.log(`Priority 2 Shared : ${summary.globalPriorityAllocation.sharedPaidLkr.toFixed(2)} / ${summary.globalPriorityAllocation.sharedPayableLkr.toFixed(2)} (Rem: ${summary.globalPriorityAllocation.sharedRemainingLkr.toFixed(2)})`);
-    console.log(`Total Settled/Rem : ${summary.totalSettledToChinaLkr.toFixed(2)} / ${summary.remainingSupplierBalanceLkr.toFixed(2)} (${summary.totalPaymentProgressPct}%)`);
-    console.log(`Review Flags      : ${docToPersist.historicalReviewFlags.length}`);
-
-    if (args.dryRun) {
-      console.log('Dry-run validation passed. Exiting without database changes.');
-      await mongoose.disconnect();
-      return;
-    }
-
-    // Create backup before writing to MongoDB if backupDir specified
-    if (args.backupDir) {
-      fs.mkdirSync(args.backupDir, { recursive: true });
-      const backupFile = path.join(args.backupDir, `mongodb-backup-${Date.now()}.json`);
-      const allShipments = await ChinaShipment.find().lean();
-      const backupData = {
-        timestamp: new Date().toISOString(),
-        chinaShipments: allShipments,
-        globalMachinesCount: globalMachines.length,
-        globalMachinesSample: globalMachines.map(g => ({ id: g.id, brand: g.brand, model: g.model, initialStock: g.initialStock }))
-      };
-      fs.writeFileSync(backupFile, JSON.stringify(backupData, null, 2), 'utf8');
-      console.log(`Pre-import MongoDB backup saved to: ${backupFile}`);
-    }
-
-    const { financialSummary: _omitSummary, ...mongoDoc } = docToPersist;
-    await ChinaShipment.findOneAndUpdate(
-      { id: mongoDoc.id },
-      { $set: mongoDoc },
-      { upsert: true, new: true, runValidators: true }
-    );
-
-    const verified = await ChinaShipment.findOne({ id: mongoDoc.id }).lean();
-    if (!verified || (verified.items || []).length !== 30) {
-      throw new Error('Post-write verification failed in MongoDB');
-    }
-    console.log(`SUCCESS: Authoritative ChinaShipment ${verified.id} persisted in MongoDB (${verified.items.length} items).`);
   } finally {
-    await mongoose.disconnect();
+    if (compare) await mongoose.disconnect();
   }
 }
 
-runCli().catch((err) => {
-  console.error('IMPORT FAILED:', err);
-  process.exit(1);
+main().catch(error => {
+  // Driver errors may contain connection information. Emit only approved messages.
+  console.error(error.name === 'Error' ? error.message : 'Import failed. Check the workbook, connectivity and validation.');
+  process.exitCode = 1;
 });

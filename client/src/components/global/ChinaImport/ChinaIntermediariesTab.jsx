@@ -17,14 +17,17 @@ import {
 } from 'lucide-react';
 import { formatLKR } from '../../../utils/formatters';
 
-export function ChinaIntermediariesTab({ 
+export function ChinaIntermediariesTab(props) {
+  return props.shipment ? <ChinaIntermediariesTabContent {...props} /> : null;
+}
+
+function ChinaIntermediariesTabContent({
   shipment, 
   onOpenIntermediaryAdvanceModal, 
   onOpenSupplierPaymentModal,
   onEditIntermediaryAdvance,
   onDeleteIntermediaryAdvance
 }) {
-  if (!shipment) return null;
 
   const intermediaries = shipment.intermediaries || [];
   const advances = shipment.intermediaryAdvances || [];
@@ -37,15 +40,9 @@ export function ChinaIntermediariesTab({
   const selectedInter = intermediaries.find(i => i.id === selectedIntermediaryId) || intermediaries[0];
 
   // Build unified running ledger for selected intermediary
-  const relevantAdvances = advances.filter(a => 
-    a.intermediaryId === selectedInter?.id || 
-    (a.intermediaryName && selectedInter?.name && a.intermediaryName.toLowerCase().includes(selectedInter.name.toLowerCase()))
-  );
-
-  const relevantPayments = supplierPayments.filter(p => 
-    p.intermediaryId === selectedInter?.id || 
-    (p.intermediaryName && selectedInter?.name && p.intermediaryName.toLowerCase().includes(selectedInter.name.toLowerCase()))
-  );
+  const summaryRow = shipment.financialSummary?.intermediariesSummary?.find(item => item.id === selectedInter?.id);
+  const relevantAdvances = advances.filter(item => summaryRow?.advanceIds?.includes(item.id));
+  const relevantPayments = supplierPayments.filter(item => summaryRow?.paymentIds?.includes(item.id));
 
   // Combine and sort chronologically
   const unifiedLedger = [
@@ -72,7 +69,7 @@ export function ChinaIntermediariesTab({
       currency: p.currency || 'RMB',
       foreignAmount: Number(p.foreignAmount) || 0,
       appliedFxRate: Number(p.appliedFxRate) || 0,
-      settledLkr: Number(p.settledLkr) || 0,
+      settledLkr: p.status === 'Confirmed' ? Number(p.settledLkr ?? 0) : 0,
       notes: p.notes
     }))
   ].sort((a, b) => (a.date || '').localeCompare(b.date || ''));

@@ -2,7 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { X, Boxes, CheckCircle2, DollarSign, Sparkles, RefreshCw } from 'lucide-react';
 import { formatLKR } from '../../utils/formatters';
 
-export function GlobalMachineModal({
+export function GlobalMachineModal(props) {
+  return props.isOpen ? <GlobalMachineModalContent {...props} /> : null;
+}
+
+function GlobalMachineModalContent({
   isOpen,
   mode = 'ADD', // 'ADD' or 'EDIT'
   initialData = null,
@@ -13,7 +17,6 @@ export function GlobalMachineModal({
   onSubmit,
   onSave // alternate callback prop name from App.jsx
 }) {
-  if (!isOpen) return null;
 
   const activeData = initialData || machine;
   const effectiveMode = (activeData && activeData.id) ? 'EDIT' : (mode || 'ADD');

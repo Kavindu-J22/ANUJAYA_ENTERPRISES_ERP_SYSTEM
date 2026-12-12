@@ -17,6 +17,7 @@ import { formatLKR } from '../../utils/formatters';
 
 export function GlobalSaleModal({
   isOpen,
+  readOnly,
   mode = 'ADD', // 'ADD' or 'EDIT'
   initialData = null,
   sale = null, // alternate prop name from App.jsx
@@ -30,8 +31,6 @@ export function GlobalSaleModal({
   onSave, // alternate callback prop name from App.jsx
   onOpenAddClientModal
 }) {
-  if (!isOpen) return null;
-
   const activeData = initialData || sale;
   const effectiveMode = (activeData && activeData.id) ? 'EDIT' : (mode || 'ADD');
 
@@ -66,6 +65,7 @@ export function GlobalSaleModal({
   const [date, setDate] = useState(() => activeData?.date || new Date().toISOString().slice(0, 10));
   const [warranty, setWarranty] = useState(() => activeData?.warranty || '1-Year Comprehensive Warranty (Motor & PCB)');
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
 
   // Sync state whenever activeData or prefilledMachineId changes or modal opens
   useEffect(() => {
@@ -100,7 +100,7 @@ export function GlobalSaleModal({
       setWarranty(activeData?.warranty || '1-Year Comprehensive Warranty (Motor & PCB)');
       setError('');
     }
-  }, [isOpen, activeData, prefilledMachineId, machines]);
+  }, [isOpen, activeData, prefilledMachineId]);
 
   // Handle client selection from registered clients
   const handleClientSelect = (selectedId) => {
@@ -129,7 +129,7 @@ export function GlobalSaleModal({
       totalCostLKR,
       wholesalePrice: selectedMachine.wholesalePrice || 0,
       retailPrice: selectedMachine.retailPrice || 0,
-      availableStock: selectedMachine.initialStock || 0
+      availableStock: selectedMachine.availableStock ?? 0
     };
   }, [selectedMachine, usdRate]);
 
@@ -157,15 +157,16 @@ export function GlobalSaleModal({
     return { shareAnujaya: netProfit * 0.5, shareGlobal: netProfit * 0.5 };
   }, [profitAllocation, netProfit]);
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (saving || readOnly) return;
     setError('');
 
     if (!machineId) {
       setError('Please select a machinery model.');
       return;
     }
-    if (qty <= 0) {
+    if (!Number.isSafeInteger(Number(qty)) || Number(qty) <= 0) {
       setError('Quantity must be at least 1.');
       return;
     }
@@ -178,7 +179,12 @@ export function GlobalSaleModal({
       return;
     }
 
-    const assignedId = activeData?.id || `INV-${Math.floor(100000 + Math.random() * 900000)}`;
+    const sameMachine = activeData?.machineId === machineId;
+    const originalUnits = activeData?.id && sameMachine && !activeData.cancelled ? Number(activeData.qty ?? 1) : 0;
+    if (!activeData?.cancelled && Number(qty) > machineMetrics.availableStock + originalUnits) {
+      setError('Quantity exceeds available warehouse stock.');
+      return;
+    }
 
     const matchedRule = resolveRule(machineId);
     const derivedAnujayaShare =
@@ -187,37 +193,41 @@ export function GlobalSaleModal({
       profitAllocation === 'GLOBAL_100' ? 1 : profitAllocation === 'ANUJAYA_100' ? 0 : 0.5;
 
     const payload = {
-      id: assignedId,
       date,
       machineId,
       qty: parseInt(qty),
       unitPrice: parseFloat(unitPrice),
-      frozenExchangeRate: usdRate,
-      frozenUnitCost: machineMetrics.totalCostLKR,
+      frozenExchangeRate: sameMachine ? activeData.frozenExchangeRate ?? usdRate : usdRate,
+      frozenUnitCost: sameMachine ? activeData.frozenUnitCost ?? machineMetrics.totalCostLKR : machineMetrics.totalCostLKR,
       serialNumbers: serialNumbers.trim(),
       clientId: clientId || '',
       customer: customer.trim(),
       phone: phone.trim(),
       region,
       profitAllocation,
-      ownershipCategory: activeData?.ownershipCategory || matchedRule?.ownershipCategory || (profitAllocation === 'GLOBAL_100' ? 'GLOBAL_EXCLUSIVE' : 'SHARED'),
-      anujayaProfitShare: activeData?.anujayaProfitShare ?? derivedAnujayaShare,
-      globalProfitShare: activeData?.globalProfitShare ?? derivedGlobalShare,
-      sourceShipmentId: activeData?.sourceShipmentId || matchedRule?.sourceShipmentId || '',
-      sourceShipmentItemId: activeData?.sourceShipmentItemId || matchedRule?.sourceShipmentItemId || '',
-      sourceSku: activeData?.sourceSku || matchedRule?.sourceSku || '',
+      ownershipCategory: (sameMachine && activeData?.ownershipCategory) || matchedRule?.ownershipCategory || (profitAllocation === 'GLOBAL_100' ? 'GLOBAL_EXCLUSIVE' : 'SHARED'),
+      anujayaProfitShare: (sameMachine && activeData?.profitAllocation === profitAllocation ? activeData?.anujayaProfitShare : undefined) ?? derivedAnujayaShare,
+      globalProfitShare: (sameMachine && activeData?.profitAllocation === profitAllocation ? activeData?.globalProfitShare : undefined) ?? derivedGlobalShare,
+      sourceShipmentId: (sameMachine && activeData?.sourceShipmentId) || matchedRule?.sourceShipmentId || '',
+      sourceShipmentItemId: (sameMachine && activeData?.sourceShipmentItemId) || matchedRule?.sourceShipmentItemId || '',
+      sourceSku: (sameMachine && activeData?.sourceSku) || matchedRule?.sourceSku || '',
       payment,
       paymentStatus,
       paidAmount: paymentStatus === 'PAID' ? totalRevenue : (parseFloat(paidAmount) || 0),
       warranty,
-      cancelled: false
+      cancelled: activeData?.cancelled ?? false
     };
 
     const submitFn = onSubmit || onSave;
-    if (submitFn) {
-      submitFn(payload, effectiveMode);
+    setSaving(true);
+    try {
+      await submitFn?.(payload, effectiveMode);
+    } finally {
+      setSaving(false);
     }
   };
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 md:p-6 overflow-y-auto selection:bg-emerald-500 selection:text-white">
@@ -270,7 +280,7 @@ export function GlobalSaleModal({
               <option value="">-- Choose Machinery SKU --</option>
               {machines.map(m => (
                 <option key={m.id} value={m.id}>
-                  {m.id} | {m.brand} {m.model} (Initial: {m.initialStock} | FOB: ${m.usdPrice})
+                  {m.id} | {m.brand} {m.model} (Available: {m.availableStock} | FOB: ${m.usdPrice})
                 </option>
               ))}
             </select>
@@ -611,6 +621,7 @@ export function GlobalSaleModal({
           <div className="pt-3 sticky bottom-0 bg-carbon-950/95 backdrop-blur-md -mx-4 -mb-4 sm:-mx-6 sm:-mb-6 md:-mx-7 md:-mb-7 p-4 sm:p-5 border-t border-carbon-800/80 mt-6 z-10">
             <button
               type="submit"
+              disabled={saving || readOnly}
               className="w-full py-3.5 sm:py-4 bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-500 hover:from-emerald-500 hover:to-teal-400 font-bold text-xs uppercase tracking-wider rounded-xl text-white shadow-xl shadow-emerald-950/60 transition flex items-center justify-center gap-2"
             >
               <CheckCircle2 className="w-4 h-4" />

@@ -79,7 +79,7 @@
   <script type="text/babel">
     const { useState, useEffect, useMemo, useRef } = React;
 
-    const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyPiciglFUZIk2AuUfjdFInOJGYOoOgd6IkKtoeh3IaHXTuaCbaxy6TijiCbCK77iYRyQ/exec";
+    const GOOGLE_SCRIPT_URL = ''; // Retired legacy sync.
     const STORAGE_KEY = "ANUJAYA_ERP_MASTER_ULTIMATE_ENTERPRISE_V33_ADV_DOCS";
 
     function CompanyLogo({ className = "w-12 h-12" }) {
@@ -411,6 +411,7 @@
 
         setSyncStatus("Saving to Cloud...");
         const timer = setTimeout(() => {
+          if (!GOOGLE_SCRIPT_URL) return;
           fetch(GOOGLE_SCRIPT_URL, {
             method: "POST",
             mode: "no-cors",

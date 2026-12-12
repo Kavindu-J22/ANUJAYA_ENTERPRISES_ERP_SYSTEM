@@ -147,6 +147,7 @@ const GoodsReceiptSchema = new mongoose.Schema({
   warehouseLocation: { type: String, default: "Kosgama Central Bay 1-6" },
   totalUnitsReceived: { type: Number, default: 0 },
   itemsReceived: [{
+    shipmentItemId: String,
     sku: String,
     model: String,
     qty: Number,
@@ -245,6 +246,6 @@ const ChinaShipmentSchema = new mongoose.Schema({
     status: { type: String, enum: ['Open', 'Resolved'], default: 'Open' }
   }],
   notes: { type: String, default: "" }
-}, { timestamps: true });
+}, { timestamps: true, optimisticConcurrency: true });
 
 module.exports = mongoose.model('ChinaShipment', ChinaShipmentSchema);

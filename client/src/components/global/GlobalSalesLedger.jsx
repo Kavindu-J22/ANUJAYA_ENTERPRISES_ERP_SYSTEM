@@ -1,3 +1,4 @@
+import { saleAmounts } from '../../utils/saleAmounts';
 import React, { useState, useMemo } from 'react';
 import { 
   Receipt, 
@@ -39,34 +40,7 @@ export function GlobalSalesLedger({
     return sales.map(s => {
       const machine = machines.find(m => m.id === s.machineId) || {};
       
-      let unitCost = s.frozenUnitCost;
-      if (unitCost === undefined || unitCost === null) {
-        const baseCost = (parseFloat(machine.usdPrice) || 0) * (s.frozenExchangeRate || usdRate);
-        unitCost = baseCost + (parseFloat(machine.taxLKR) || 0);
-      }
-
-      const qty = parseInt(s.qty) || 1;
-      const unitPrice = parseFloat(s.unitPrice) || 0;
-      const totalRevenue = qty * unitPrice;
-      const totalCost = qty * unitCost;
-      const netProfit = totalRevenue - totalCost;
-
-      const rawPaid = s.paidAmount !== undefined && s.paidAmount !== null ? s.paidAmount : s.amountPaid;
-      const paidAmount = s.paymentStatus === 'PAID' 
-        ? totalRevenue 
-        : (parseFloat(rawPaid) || 0);
-      const receivable = Math.max(0, totalRevenue - paidAmount);
-
-      return {
-        ...s,
-        machine,
-        unitCost,
-        totalRevenue,
-        totalCost,
-        netProfit,
-        paidAmount,
-        receivable
-      };
+      return { ...s, machine, ...saleAmounts(s, machine, usdRate) };
     });
   }, [sales, machines, usdRate]);
 

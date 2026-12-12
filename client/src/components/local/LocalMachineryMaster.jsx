@@ -16,7 +16,6 @@ import { formatLKR } from '../../utils/formatters';
 
 export function LocalMachineryMaster({
   machines,
-  customers,
   onOpenAddModal,
   onOpenEditModal,
   onDeleteMachine,
@@ -25,35 +24,6 @@ export function LocalMachineryMaster({
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
-
-  // Compute live yard availability from active customer rentals
-  const enrichedYardMachines = useMemo(() => {
-    return (machines || []).map(m => {
-      const modelKey = (m.model || '').toLowerCase();
-      const codeKey = (m.machineCode || '').toLowerCase();
-      let onRentCount = 0;
-
-      (customers || []).filter(c => !c.isArchived).forEach(c => {
-        (c.rentals || []).filter(r => r.status === 'Active').forEach(r => {
-          const rModel = (r.model || '').toLowerCase();
-          const rCode = (r.machineCode || '').toLowerCase();
-          if ((codeKey && rCode && codeKey === rCode) ||
-              (modelKey && rModel && (rModel.includes(modelKey) || modelKey.includes(rModel)))) {
-            onRentCount++;
-          }
-        });
-      });
-
-      const totalStock = parseInt(m.totalYardStock) || 1;
-      const availableInYard = Math.max(0, totalStock - onRentCount);
-
-      return {
-        ...m,
-        onRentCount,
-        availableInYard
-      };
-    });
-  }, [machines, customers]);
 
   // Categories
   const categories = [
@@ -67,7 +37,7 @@ export function LocalMachineryMaster({
   ];
 
   const filteredMachines = useMemo(() => {
-    return enrichedYardMachines.filter(m => {
+    return machines.filter(m => {
       const matchCat = selectedCategory === 'ALL' || m.category === selectedCategory;
       const q = searchQuery.toLowerCase().trim();
       const matchSearch = !q ||
@@ -78,7 +48,7 @@ export function LocalMachineryMaster({
         (m.yardLocation || '').toLowerCase().includes(q);
       return matchCat && matchSearch;
     });
-  }, [enrichedYardMachines, selectedCategory, searchQuery]);
+  }, [machines, selectedCategory, searchQuery]);
 
   return (
     <section className="space-y-6 animate-fadeIn">
