@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { X, Ship, Plus, CheckCircle2 } from 'lucide-react';
 
-export function NewShipmentModal({ isOpen, onClose, onSave }) {
-  const [formData, setFormData] = useState({
+export function NewShipmentModal({ isOpen, onClose, onSave, machines = [] }) {
+  const [formData, setFormData] = useState(() => ({
     shipmentNo: `2026(SLLK)${Math.floor(100 + Math.random() * 900)}`,
     supplierName: "China Juki Industrial Machinery Export Corp.",
     invoiceNo: `INV-CN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -19,8 +19,9 @@ export function NewShipmentModal({ isOpen, onClose, onSave }) {
     budgetUsdRate: 330,
     budgetCustomsLkr: 2500000,
     partnerRatio: 0.50
-  });
+  }));
 
+  const [sku, setSku] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -30,10 +31,16 @@ export function NewShipmentModal({ isOpen, onClose, onSave }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (loading) return;
+    const machine = machines.find(item => item.id === sku);
+    if (!machine) {
+      setError('Select the verified Global Warehouse SKU.');
+      return;
+    }
     setLoading(true);
     try {
       const newShipment = {
-        ...formData,
+        ...Object.fromEntries(Object.entries(formData).filter(([key]) => key !== 'partnerRatio')),
         totalUnits: Number(formData.totalUnits) || 0,
         fobUsd: Number(formData.fobUsd) || 0,
         budgetUsdRate: Number(formData.budgetUsdRate) || 330,
@@ -42,13 +49,14 @@ export function NewShipmentModal({ isOpen, onClose, onSave }) {
         status: "in_transit",
         items: [
           {
-            id: "CSI-NEW-01",
-            sku: "M-01",
-            brand: "JUKI",
-            model: "DDL-8700-7 Lockstitch",
-            name: "High Speed 1-Needle Lockstitch Workstation",
+            id: "CSI-01",
+            sku: machine.id,
+            globalMachineId: machine.id,
+            brand: machine.brand,
+            model: machine.model,
+            name: machine.name,
             category: "Industrial Sewing Machines",
-            unit: "SETS",
+            unit: machine.unit || "SETS",
             qtyOrdered: Number(formData.totalUnits),
             qtyShipped: Number(formData.totalUnits),
             qtyReceived: 0,
@@ -84,17 +92,7 @@ export function NewShipmentModal({ isOpen, onClose, onSave }) {
         ],
         intermediaryAdvances: [],
         supplierPayments: [],
-        customsExpenses: [],
-        goodsReceipts: [],
-        auditLogs: [
-          {
-            id: `LOG-${Date.now().toString().slice(-6)}`,
-            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-            action: "Shipment Created",
-            user: "Admin",
-            details: `Created shipment ${formData.shipmentNo} with budget LKR ${totalBudgetLkr.toLocaleString()}`
-          }
-        ]
+        customsExpenses: []
       };
 
       await onSave(newShipment);
@@ -133,6 +131,15 @@ export function NewShipmentModal({ isOpen, onClose, onSave }) {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4 font-mono text-xs">
+        <label className="block text-xs text-slate-300">
+          Verified Global Warehouse SKU
+          <select required value={sku} onChange={event => setSku(event.target.value)}
+            className="mt-2 block w-full rounded-xl border border-carbon-700 bg-carbon-900 p-2 text-white">
+            <option value="">Select a machine SKU</option>
+            {machines.map(machine => <option key={machine.id} value={machine.id}>{machine.id} | {machine.model}</option>)}
+          </select>
+        </label>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="text-[10px] uppercase font-bold text-slate-400 block mb-1">Shipment / Invoice No</label>

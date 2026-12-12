@@ -1,3 +1,4 @@
+const { randomUUID } = require('node:crypto');
 const store = require('../data/store');
 const { sendRentalDueAlertEmail } = require('./emailService');
 
@@ -227,7 +228,7 @@ async function triggerAlertEmailForCustomer(customerId) {
   });
 
   const logEntry = {
-    id: "AL-" + Date.now(),
+    id: "AL-" + randomUUID(),
     customerId: customer.id,
     customerName: customer.name,
     alertType: alertTypeToUse,

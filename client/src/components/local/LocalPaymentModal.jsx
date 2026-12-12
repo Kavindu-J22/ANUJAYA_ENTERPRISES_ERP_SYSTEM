@@ -1,8 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, CreditCard, CheckCircle2 } from 'lucide-react';
 import { formatLKR } from '../../utils/formatters';
 
-export function LocalPaymentModal({
+export function LocalPaymentModal(props) {
+  return props.isOpen ? <LocalPaymentModalContent {...props} /> : null;
+}
+
+function LocalPaymentModalContent({
   isOpen,
   customers,
   prefilledCustomer = null,
@@ -12,7 +16,6 @@ export function LocalPaymentModal({
   onClose,
   onSubmit
 }) {
-  if (!isOpen) return null;
 
   const [customerId, setCustomerId] = useState(initialData?.customerId || prefilledCustomer?.id || (customers[0]?.id || ''));
   const [amount, setAmount] = useState(initialData?.amount || '');
@@ -52,31 +55,35 @@ export function LocalPaymentModal({
 
   const selectedCustomer = customers.find(c => c.id === customerId);
 
-  const handleSubmit = (e) => {
+  const [saving, setSaving] = useState(false);
+  const defaultReference = useRef(null);
+
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     const parsedAmount = parseFloat(amount);
     if (!parsedAmount || parsedAmount <= 0) return;
 
     const targetMonth = (paymentMonth || activeMonth || 'August 2026').trim();
 
+    defaultReference.current ||= `REC-${crypto.randomUUID()}`;
     const payload = {
       customerId,
       customerName: selectedCustomer ? selectedCustomer.name : 'Garment Client',
       amount: parsedAmount,
       method,
-      refNo: refNo.trim() || `REC-${Date.now().toString().slice(-6)}`,
+      refNo: refNo.trim() || defaultReference.current,
       date,
       month: targetMonth,
       remarks: remarks.trim()
     };
 
-    if (mode === 'EDIT' && initialData) {
-      payload.id = initialData.id;
-    } else {
-      payload.id = "pay_" + Date.now();
+    setSaving(true);
+    try {
+      await onSubmit(payload, mode);
+    } finally {
+      setSaving(false);
     }
-
-    onSubmit(payload, mode);
   };
 
   return (
@@ -198,7 +205,7 @@ export function LocalPaymentModal({
           </div>
 
           <button
-            type="submit"
+            type="submit" disabled={saving}
             className="w-full py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 font-bold text-xs uppercase tracking-wider rounded-xl text-white shadow-lg transition flex items-center justify-center gap-2 mt-4"
           >
             <CheckCircle2 className="w-4 h-4" />

@@ -1146,12 +1146,12 @@
   <div id="toastContainer" class="fixed bottom-6 right-6 z-50 flex flex-col gap-2.5 pointer-events-none"></div>
 
   <script>
-    const GOOGLE_SHEET_API_URL = "https://script.google.com/macros/s/AKfycbz0WIKArW8L_No3jxxrQCUibC1O_PIDJq3Dr27yjIWLNjuZaZc3YplHGJCKgL3GFv5E/exec";
+    const GOOGLE_SHEET_API_URL = ''; // Retired legacy sync.
 
     // Authentication Setup
     const AUTH_ROLES = {
-      ADMIN: { pin: "9900", role: "ADMIN", title: "Consortium Admin" },
-      PARTNER: { pin: "1234", role: "PARTNER", title: "Consortium Partner" }
+      ADMIN: { pin: null, role: "ADMIN", title: "Consortium Admin" },
+      PARTNER: { pin: null, role: "PARTNER", title: "Consortium Partner" }
     };
     let selectedLoginRole = 'ADMIN';
     let currentUser = JSON.parse(sessionStorage.getItem('ag_erp_auth_user')) || null;
@@ -1291,7 +1291,7 @@
       const pin = document.getElementById('loginPinInput').value.trim();
       const targetRole = AUTH_ROLES[selectedLoginRole];
 
-      if (pin === targetRole.pin) {
+      if (targetRole.pin !== null && pin === targetRole.pin) {
         currentUser = { role: targetRole.role, title: targetRole.title };
         sessionStorage.setItem('ag_erp_auth_user', JSON.stringify(currentUser));
         document.getElementById('loginGateModal').classList.add('hidden');

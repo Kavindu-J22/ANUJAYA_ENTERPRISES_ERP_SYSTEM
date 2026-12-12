@@ -1,60 +1,56 @@
 import React, { useState } from 'react';
-import { 
-  Warehouse, 
-  Boxes, 
-  CheckCircle2, 
-  AlertCircle, 
-  ShieldCheck, 
-  Calendar, 
-  MapPin, 
-  UserCheck, 
-  Truck,
-  ArrowRight
-} from 'lucide-react';
-import { formatLKR } from '../../../utils/formatters';
+import { Warehouse, Boxes, CheckCircle2, AlertCircle, ShieldCheck } from 'lucide-react';
 
-export function ChinaInventoryIntakeTab({ shipment, onExecuteGoodsReceipt }) {
-  if (!shipment) return null;
-
+export function ChinaInventoryIntakeTab({ shipment, onExecuteGoodsReceipt, onVerifyWarehouseSku, readOnly }) {
   const items = shipment.items || [];
-  const summary = shipment.financialSummary || {};
-  const totalShipmentUnits = Number(summary.totalUnits ?? shipment.totalUnits ?? items.reduce((s, i) => s + (Number(i.qtyOrdered) || 0), 0));
-  const goodsReceipts = shipment.goodsReceipts || [];
-  const isAlreadyIntaked = goodsReceipts.length > 0 && goodsReceipts.some(g => g.intakeConfirmed);
-
-  const [receiptDate, setReceiptDate] = useState(new Date().toISOString().slice(0, 10));
-  const [receivedBy, setReceivedBy] = useState('Kosgama Yard Operations Team');
+  const totalShipmentUnits = items.reduce((total, item) => total + Number(item.qtyOrdered), 0);
+  const isAlreadyIntaked = items.length > 0 && items.every(item => item.qtyReceived === item.qtyOrdered);
+  const [receiptDate, setReceiptDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [warehouseLocation, setWarehouseLocation] = useState('Kosgama Central Machinery Fleet Yard Bays 1-6');
-  const [notes, setNotes] = useState(`Complete shipment ${totalShipmentUnits} units unloaded, inspected, and verified against packing list`);
+  const [quantities, setQuantities] = useState({});
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
+  const disabled = loading || readOnly || shipment.status === 'closed';
+  const receiving = items.map(item => ({
+    id: item.id,
+    qtyReceived: Number(quantities[item.id] ?? 0),
+    remaining: Math.max(0, item.qtyOrdered - (item.qtyReceived ?? 0))
+  }));
+  const lines = receiving.filter(item => item.qtyReceived > 0).map(({ id, qtyReceived }) => ({ id, qtyReceived }));
+  const invalidQuantity = receiving.some(item => !Number.isSafeInteger(item.qtyReceived) ||
+    item.qtyReceived < 0 || item.qtyReceived > item.remaining);
 
   const handleConfirmIntake = async () => {
+    if (disabled) return;
+    if (invalidQuantity) {
+      setMessage('Error: Enter whole quantities within the remaining units.');
+      return;
+    }
+    if (lines.length === 0) return;
     setLoading(true);
     setMessage('');
     try {
-      const receiptPayload = {
-        receiptDate,
-        receivedBy,
-        warehouseLocation,
-        notes,
-        items: items.map(item => ({
-          id: item.id,
-          sku: item.sku,
-          brand: item.brand,
-          model: item.model,
-          name: item.name,
-          unit: item.unit,
-          qtyReceived: item.qtyOrdered,
-          unitFobUsd: item.unitFobUsd,
-          globalMachineId: item.globalMachineId
-        }))
-      };
-
-      await onExecuteGoodsReceipt(receiptPayload);
-      setMessage('Physical goods receipt successfully executed and synced to Global Machinery Warehouse!');
+      await onExecuteGoodsReceipt({ receiptDate, warehouseLocation, items: lines });
+      setQuantities({});
+      setMessage('Physical goods receipt recorded and warehouse stock updated.');
     } catch (err) {
       setMessage(`Error: ${err.message || 'Failed to complete stock intake'}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifySku = async item => {
+    const globalMachineId = window.prompt('Confirm the exact Global Warehouse SKU for this shipment item.', item.globalMachineId || item.sku)?.trim();
+    if (!globalMachineId) return;
+    const reason = window.prompt('Record how you verified the SKU and confirmed that earlier warehouse stock excludes these units.')?.trim();
+    if (!reason) return;
+    setLoading(true);
+    try {
+      await onVerifyWarehouseSku(item.id, { globalMachineId, reason });
+      setMessage(`Verified warehouse SKU ${globalMachineId} for ${item.sku}.`);
+    } catch (error) {
+      setMessage(`Error: ${error.message}`);
     } finally {
       setLoading(false);
     }
@@ -80,7 +76,7 @@ export function ChinaInventoryIntakeTab({ shipment, onExecuteGoodsReceipt }) {
                 )}
               </h3>
               <p className="text-xs text-slate-400 font-mono mt-0.5">
-                Connecting China Import Shipment {shipment.shipmentNo} to Central Fleet Warehouse (Global Machinery Master)
+                Enter the physical quantity received for each line. The placeholder shows the remaining units.
               </p>
             </div>
           </div>
@@ -88,7 +84,7 @@ export function ChinaInventoryIntakeTab({ shipment, onExecuteGoodsReceipt }) {
           {!isAlreadyIntaked ? (
             <button
               onClick={handleConfirmIntake}
-              disabled={loading}
+              disabled={disabled || lines.length === 0}
               className="px-5 py-2.5 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white rounded-xl text-xs font-bold font-mono transition flex items-center gap-2 shadow-lg shadow-emerald-950/40 disabled:opacity-60"
             >
               <CheckCircle2 className="w-4 h-4" />
@@ -118,7 +114,7 @@ export function ChinaInventoryIntakeTab({ shipment, onExecuteGoodsReceipt }) {
             <label className="text-[10px] text-slate-500 uppercase block font-bold mb-1">Receipt Date</label>
             <input
               type="date"
-              disabled={isAlreadyIntaked}
+              disabled={isAlreadyIntaked || disabled}
               value={receiptDate}
               onChange={(e) => setReceiptDate(e.target.value)}
               className="w-full px-3 py-2 rounded-xl bg-carbon-900 border border-carbon-700 text-white font-bold disabled:opacity-75"
@@ -126,21 +122,10 @@ export function ChinaInventoryIntakeTab({ shipment, onExecuteGoodsReceipt }) {
           </div>
 
           <div>
-            <label className="text-[10px] text-slate-500 uppercase block font-bold mb-1">Received & Verified By</label>
-            <input
-              type="text"
-              disabled={isAlreadyIntaked}
-              value={receivedBy}
-              onChange={(e) => setReceivedBy(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-carbon-900 border border-carbon-700 text-white disabled:opacity-75"
-            />
-          </div>
-
-          <div>
             <label className="text-[10px] text-slate-500 uppercase block font-bold mb-1">Target Warehouse Location</label>
             <input
               type="text"
-              disabled={isAlreadyIntaked}
+              disabled={isAlreadyIntaked || disabled}
               value={warehouseLocation}
               onChange={(e) => setWarehouseLocation(e.target.value)}
               className="w-full px-3 py-2 rounded-xl bg-carbon-900 border border-carbon-700 text-white disabled:opacity-75"
@@ -173,22 +158,42 @@ export function ChinaInventoryIntakeTab({ shipment, onExecuteGoodsReceipt }) {
                 <th className="py-3 px-4">Model Name</th>
                 <th className="py-3 px-3 text-right">Qty Ordered</th>
                 <th className="py-3 px-3 text-right">Qty Received</th>
+                <th className="py-3 px-3 text-center">Receive now</th>
                 <th className="py-3 px-3 text-center">Unit</th>
                 <th className="py-3 px-4 text-center">Warehouse Sync Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-carbon-800 text-slate-300">
-              {items.map((item, idx) => {
-                const isItemReceived = item.stockIntakeStatus === 'received' || isAlreadyIntaked;
+              {items.map((item) => {
+                const remaining = Math.max(0, item.qtyOrdered - (item.qtyReceived ?? 0));
+                const isItemReceived = remaining === 0;
 
                 return (
-                  <tr key={idx} className="hover:bg-carbon-900/50 transition">
-                    <td className="py-2.5 px-3 font-bold text-sky-400">{item.sku}</td>
+                  <tr key={item.id} className="hover:bg-carbon-900/50 transition">
+                    <td className="py-2.5 px-3 font-bold text-sky-400">
+                      {item.sku}
+                      {item.mappingStatus === 'verified' && <span className="block text-emerald-300">{item.globalMachineId}</span>}
+                      {(item.qtyReceived ?? 0) === 0 && !isItemReceived && (
+                        <button type="button" disabled={disabled} onClick={() => handleVerifySku(item)}
+                          className="block text-xs text-slate-300 underline disabled:opacity-60">Verify SKU</button>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 font-bold text-white">{item.brand}</td>
                     <td className="py-2.5 px-4 font-bold text-slate-200">{item.model}</td>
                     <td className="py-2.5 px-3 text-right font-bold text-white">{item.qtyOrdered}</td>
                     <td className="py-2.5 px-3 text-right font-bold text-emerald-400">
-                      {isItemReceived ? item.qtyOrdered : item.qtyReceived || 0}
+                      {item.qtyReceived ?? 0}
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      <input
+                        aria-label={`Receive quantity for ${item.sku}`}
+                        type="number" min="0" max={remaining} step="1"
+                        disabled={disabled || isItemReceived}
+                        value={quantities[item.id] ?? ''}
+                        placeholder={String(remaining)}
+                        onChange={event => setQuantities(previous => ({ ...previous, [item.id]: event.target.value }))}
+                        className="w-20 rounded-lg bg-carbon-900 border border-carbon-700 p-2 text-white"
+                      />
                     </td>
                     <td className="py-2.5 px-3 text-center text-slate-400 text-[10px]">{item.unit || 'SETS'}</td>
                     <td className="py-2.5 px-4 text-center">

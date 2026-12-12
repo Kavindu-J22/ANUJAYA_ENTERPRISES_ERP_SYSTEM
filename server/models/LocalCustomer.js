@@ -1,6 +1,9 @@
 const mongoose = require('mongoose');
 
 const RentalItemSchema = new mongoose.Schema({
+  yardMachineId: { type: String },
+  inventorySource: { type: String, enum: ['YARD', 'EXTERNAL'] },
+  returnDate: { type: String },
   machineId: { type: String, required: true },
   machineCode: { type: String, default: "" },
   model: { type: String, required: true },

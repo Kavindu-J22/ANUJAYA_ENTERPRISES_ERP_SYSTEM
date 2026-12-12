@@ -36,18 +36,16 @@ app.use(cors({
 
     const isAllowed =
       allowedOrigins.includes(origin) ||
-      origin.endsWith('.vercel.app') ||
-      origin.includes('localhost') ||
-      origin.includes('127.0.0.1');
+      (process.env.CORS_ORIGINS || '').split(',').some(value => value.trim() === origin);
 
     if (isAllowed) {
       return callback(null, true);
     }
-    return callback(null, true);
+    return callback(null, false);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'Idempotency-Key']
 }));
 
 app.use(express.json({ limit: '20mb' }));
@@ -88,12 +86,11 @@ app.use((req, res, next) => {
 
 // Start Server
 async function startServer() {
-  await connectDB();
-  await initializeAdminAuth();
   mongoose.connection.on('connected', () => {
     initializeAdminAuth().catch(err => console.warn('[Auth] Reconnect init warning:', err.message));
   });
-  initCronScheduler();
+  connectDB({ retry: true });
+  if (process.env.ENABLE_ALERT_CRON !== 'false') initCronScheduler();
 
   app.listen(PORT, '0.0.0.0', () => {
     const hostUrl = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
@@ -107,6 +104,11 @@ async function startServer() {
   });
 }
 
-startServer().catch(err => {
-  console.error("Critical server bootstrap error:", err);
-});
+if (require.main === module) {
+  startServer().catch(() => {
+    console.error('Critical server bootstrap error.');
+    process.exitCode = 1;
+  });
+}
+
+module.exports = app;

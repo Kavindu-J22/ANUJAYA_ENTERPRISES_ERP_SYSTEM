@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   Ship, 
   LayoutDashboard, 
@@ -36,10 +36,17 @@ import { RecordCustomsExpenseModal } from './RecordCustomsExpenseModal';
 import { NewShipmentModal } from './NewShipmentModal';
 import { ChinaPrintableReportModal } from './ChinaPrintableReportModal';
 
-export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachines }) {
+export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachines, dataStale, machines }) {
   const [shipments, setShipments] = useState([]);
   const [selectedShipmentId, setSelectedShipmentId] = useState('');
   const [loading, setLoading] = useState(true);
+  const [shipmentError, setShipmentError] = useState('');
+  const requestSequence = useRef(0);
+
+  const applyShipment = (id, incoming) => {
+    setShipments(previous => previous.map(shipment =>
+      shipment.id === id && (incoming.__v ?? 0) >= (shipment.__v ?? 0) ? incoming : shipment));
+  };
   const [activeSubTab, setActiveSubTab] = useState('dashboard');
 
   // Modal Open States
@@ -56,31 +63,26 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
 
   // Fetch all shipments on load
-  const fetchShipments = async () => {
+  const fetchShipments = useCallback(async () => {
+    const request = ++requestSequence.current;
+    const mutationVersion = api.getMutationVersion();
     setLoading(true);
-    try {
-      const res = await api.getChinaShipments();
-      if (res.success) {
-        const list = Array.isArray(res.data) ? res.data : [];
-        setShipments(list);
-        if (list.length > 0) {
-          if (!selectedShipmentId || !list.find(s => s.id === selectedShipmentId)) {
-            setSelectedShipmentId(list[0].id);
-          }
-        } else {
-          setSelectedShipmentId('');
-        }
-      }
-    } catch (err) {
-      if (addToast) addToast("Failed to load China import shipments: " + err.message, "error");
-    } finally {
-      setLoading(false);
+    const res = await api.getChinaShipments();
+    if (request !== requestSequence.current) return;
+    setLoading(false);
+    if (mutationVersion !== api.getMutationVersion()) return;
+    if (!res.success) {
+      setShipmentError(res.error || 'Shipment information could not be refreshed.');
+      return;
     }
-  };
+    setShipmentError('');
+    setShipments(res.data);
+    setSelectedShipmentId(previous => res.data.some(item => item.id === previous) ? previous : res.data[0]?.id || '');
+  }, []);
 
   useEffect(() => {
-    fetchShipments();
-  }, []);
+    if (!dataStale) fetchShipments();
+  }, [dataStale, fetchShipments]);
 
   const activeShipment = shipments.find(s => s.id === selectedShipmentId) || shipments[0] || null;
 
@@ -93,11 +95,12 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
         recordedBy: currentUser?.title || "Admin"
       });
       if (res.success) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast(`Partner receipt ${receiptData.receiptId} recorded successfully!`, "success");
       } else throw new Error(res.error);
     } catch (err) {
       if (addToast) addToast("Failed to record partner receipt: " + err.message, "error");
+      throw err;
     }
   };
 
@@ -109,11 +112,12 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
         recordedBy: currentUser?.title || "Admin"
       });
       if (res.success) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast(`China payment ${paymentData.trxId} recorded successfully!`, "success");
       } else throw new Error(res.error);
     } catch (err) {
       if (addToast) addToast("Failed to record China payment: " + err.message, "error");
+      throw err;
     }
   };
 
@@ -125,11 +129,12 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
         recordedBy: currentUser?.title || "Admin"
       });
       if (res.success) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast(`Cash advance to ${advanceData.intermediaryName} recorded!`, "success");
       } else throw new Error(res.error);
     } catch (err) {
       if (addToast) addToast("Failed to record cash advance: " + err.message, "error");
+      throw err;
     }
   };
 
@@ -138,11 +143,12 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.addCustomsExpense(activeShipment.id, expenseData);
       if (res.success) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast("Customs / clearing fee recorded!", "success");
       } else throw new Error(res.error);
     } catch (err) {
       if (addToast) addToast("Failed to record customs expense: " + err.message, "error");
+      throw err;
     }
   };
 
@@ -150,13 +156,20 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.addChinaShipment(newShipmentData);
       if (res.success) {
-        setShipments(prev => [res.data, ...prev]);
+        setShipments(prev => [res.data, ...prev.filter(shipment => shipment.id !== res.data.id)]);
         setSelectedShipmentId(res.data.id);
         if (addToast) addToast(`New shipment ${newShipmentData.shipmentNo} initialized!`, "success");
       } else throw new Error(res.error);
     } catch (err) {
       if (addToast) addToast("Failed to create shipment: " + err.message, "error");
+      throw err;
     }
+  };
+
+  const handleVerifyWarehouseSku = async (itemId, data) => {
+    const res = await api.verifyChinaItemSku(activeShipment.id, itemId, data);
+    if (!res.success) throw new Error(res.error);
+    applyShipment(activeShipment.id, res.data);
   };
 
   const handleExecuteGoodsReceipt = async (receiptPayload) => {
@@ -164,12 +177,13 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.receiveChinaShipmentStock(activeShipment.id, receiptPayload);
       if (res.success) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (onRefreshGlobalMachines) onRefreshGlobalMachines();
         if (addToast) addToast("Physical stock intake successfully executed and synced to Warehouse!", "success");
       } else throw new Error(res.error);
     } catch (err) {
       if (addToast) addToast("Failed to execute stock intake: " + err.message, "error");
+      throw err;
     }
   };
 
@@ -178,7 +192,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.updateChinaShipment(activeShipment.id, { status: newStatus });
       if (res.success) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast(`Shipment status updated to: ${newStatus.toUpperCase()}`, "info");
       }
     } catch (err) {
@@ -195,9 +209,9 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
         }
         return f;
       });
-      const res = await api.updateChinaShipment(activeShipment.id, { historicalReviewFlags: updatedFlags });
+      const res = await api.updateChinaShipment(activeShipment.id, { historicalReviewFlags: updatedFlags, __v: activeShipment.__v ?? 0 });
       if (res.success) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast(`Audit flag for ${recordId} updated to ${targetStatus}`, "info");
       }
     } catch (err) {
@@ -211,7 +225,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.deletePartnerReceipt(activeShipment.id, recordId);
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Partner receipt deleted.', 'success');
       } else throw new Error(res.error);
     } catch (err) { if (addToast) addToast('Delete failed: ' + err.message, 'error'); }
@@ -222,7 +236,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.deleteSupplierPayment(activeShipment.id, recordId);
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Supplier payment deleted.', 'success');
       } else throw new Error(res.error);
     } catch (err) { if (addToast) addToast('Delete failed: ' + err.message, 'error'); }
@@ -233,7 +247,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.deleteIntermediaryAdvance(activeShipment.id, recordId);
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Cash advance record deleted.', 'success');
       } else throw new Error(res.error);
     } catch (err) { if (addToast) addToast('Delete failed: ' + err.message, 'error'); }
@@ -244,7 +258,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     try {
       const res = await api.deleteCustomsExpense(activeShipment.id, recordId);
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Customs expense deleted.', 'success');
       } else throw new Error(res.error);
     } catch (err) { if (addToast) addToast('Delete failed: ' + err.message, 'error'); }
@@ -252,15 +266,12 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
 
   const handleDeleteActiveShipment = async () => {
     if (!activeShipment) return;
-    if (!window.confirm(`Are you sure you want to permanently delete Shipment ${activeShipment.shipmentNo || activeShipment.id}? All its linked records will be deleted.`)) return;
+    if (!window.confirm(`Are you sure you want to permanently delete Shipment ${activeShipment.shipmentNo || activeShipment.id}? Only shipments without receipt, financial or historical records can be deleted.`)) return;
     try {
       const res = await api.deleteChinaShipment(activeShipment.id);
       if (res.success !== false) {
-        setShipments(prev => {
-          const next = prev.filter(s => s.id !== activeShipment.id);
-          setSelectedShipmentId(next.length > 0 ? next[0].id : '');
-          return next;
-        });
+        setShipments(prev => prev.filter(s => s.id !== activeShipment.id));
+        setSelectedShipmentId(previous => previous === activeShipment.id ? '' : previous);
         if (addToast) addToast(`Shipment ${activeShipment.shipmentNo || activeShipment.id} deleted.`, 'info');
       } else throw new Error(res.error);
     } catch (err) {
@@ -277,13 +288,13 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
   const handleSaveEditedPartnerReceipt = async (formData) => {
     if (!activeShipment || !editingPartnerReceipt) return;
     try {
-      const res = await api.updatePartnerReceipt(activeShipment.id, editingPartnerReceipt.id, formData);
+      const res = await api.updatePartnerReceipt(activeShipment.id, editingPartnerReceipt.id, { ...formData, updatedAt: editingPartnerReceipt.updatedAt });
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Partner receipt updated!', 'success');
         setEditingPartnerReceipt(null);
       } else throw new Error(res.error);
-    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error'); }
+    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error');  throw err; }
   };
 
   const handleEditSupplierPayment = (record) => {
@@ -294,13 +305,13 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
   const handleSaveEditedSupplierPayment = async (formData) => {
     if (!activeShipment || !editingSupplierPayment) return;
     try {
-      const res = await api.updateSupplierPayment(activeShipment.id, editingSupplierPayment.id, formData);
+      const res = await api.updateSupplierPayment(activeShipment.id, editingSupplierPayment.id, { ...formData, updatedAt: editingSupplierPayment.updatedAt });
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Supplier payment updated!', 'success');
         setEditingSupplierPayment(null);
       } else throw new Error(res.error);
-    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error'); }
+    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error');  throw err; }
   };
 
   const handleEditIntermediaryAdvance = (record) => {
@@ -312,13 +323,13 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
   const handleSaveEditedIntermediaryAdvance = async (formData) => {
     if (!activeShipment || !editingIntermediaryAdvance) return;
     try {
-      const res = await api.updateIntermediaryAdvance(activeShipment.id, editingIntermediaryAdvance.id, formData);
+      const res = await api.updateIntermediaryAdvance(activeShipment.id, editingIntermediaryAdvance.id, { ...formData, updatedAt: editingIntermediaryAdvance.updatedAt });
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Cash advance updated!', 'success');
         setEditingIntermediaryAdvance(null);
       } else throw new Error(res.error);
-    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error'); }
+    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error');  throw err; }
   };
 
   const handleEditCustomsExpense = (record) => {
@@ -329,16 +340,16 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
   const handleSaveEditedCustomsExpense = async (formData) => {
     if (!activeShipment || !editingCustomsExpense) return;
     try {
-      const res = await api.updateCustomsExpense(activeShipment.id, editingCustomsExpense.id, formData);
+      const res = await api.updateCustomsExpense(activeShipment.id, editingCustomsExpense.id, { ...formData, updatedAt: editingCustomsExpense.updatedAt });
       if (res.success !== false) {
-        setShipments(prev => prev.map(s => s.id === activeShipment.id ? res.data : s));
+        applyShipment(activeShipment.id, res.data);
         if (addToast) addToast('Customs expense updated!', 'success');
         setEditingCustomsExpense(null);
       } else throw new Error(res.error);
-    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error'); }
+    } catch (err) { if (addToast) addToast('Update failed: ' + err.message, 'error');  throw err; }
   };
 
-  if (loading && shipments.length === 0) {
+  if (loading && !dataStale && shipments.length === 0) {
     return (
       <div className="p-12 text-center font-mono space-y-3">
         <RefreshCw className="w-8 h-8 text-indigo-400 animate-spin mx-auto" />
@@ -354,6 +365,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
   return (
     <div className="space-y-6">
       
+      {shipmentError && <p role="status" className="text-sm text-amber-300">Cached shipment data may be stale. {shipmentError}</p>}
       {/* Top Banner & Control Deck */}
       <div className="p-6 rounded-3xl bg-gradient-to-r from-carbon-900 via-carbon-900 to-indigo-950/40 border border-carbon-700/80 shadow-2xl flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
@@ -598,6 +610,9 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
 
           {activeSubTab === 'inventory_intake' && (
             <ChinaInventoryIntakeTab
+              key={activeShipment.id}
+              readOnly={dataStale || Boolean(shipmentError)}
+              onVerifyWarehouseSku={handleVerifyWarehouseSku}
               shipment={activeShipment}
               onExecuteGoodsReceipt={handleExecuteGoodsReceipt}
             />
@@ -633,6 +648,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
 
       {/* ================= MODAL DIALOGS ================= */}
       <NewShipmentModal
+        machines={machines}
         isOpen={isNewShipmentModalOpen}
         onClose={() => setIsNewShipmentModalOpen(false)}
         onSave={handleCreateShipment}

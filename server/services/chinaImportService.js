@@ -314,47 +314,11 @@ function calculateItemOwnershipSummary(shipment) {
   const totalCustomsPaidByUs = round2(
     (shipment.customsExpenses || [])
       .filter(c => c.status === 'Paid' && (c.paidBy === 'Our Company' || !c.paidBy))
-      .reduce((sum, c) => sum + (Number(c.actualLkr || c.estimatedLkr) || 0), 0)
+      .reduce((sum, c) => sum + Number(c.actualLkr ?? (c.status === 'Paid' ? c.estimatedLkr : 0) ?? 0), 0)
   );
   const ourTotalDirectCashOutlay = round2(totalIntermediaryCashGiven + totalCustomsPaidByUs);
 
-  const intermediariesSummary = (shipment.intermediaries || []).map(inter => {
-    const advances = (shipment.intermediaryAdvances || []).filter(
-      a => a.intermediaryId === inter.id || (a.intermediaryName && a.intermediaryName.toLowerCase().includes(inter.name.toLowerCase()))
-    );
-    const totalCashGivenLkr = round2(advances.reduce((sum, a) => sum + (Number(a.amountLkr) || 0), 0));
-    const payments = confirmedPayments.filter(
-      p => p.intermediaryId === inter.id || (p.intermediaryName && p.intermediaryName.toLowerCase().includes(inter.name.toLowerCase()))
-    );
-    const totalSettledLkr = round2(payments.reduce((sum, p) => sum + (Number(p.settledLkr) || 0), 0));
-    const foreignAmountSettled = round2(payments.reduce((sum, p) => sum + (Number(p.foreignAmount) || 0), 0));
-    const netBalanceLkr = round2(totalCashGivenLkr - totalSettledLkr);
-
-    let status = "Balanced";
-    let actionInstruction = "Account is balanced and reconciled.";
-    if (netBalanceLkr < -0.01) {
-      status = "We Owe Intermediary";
-      actionInstruction = `Company must pay outstanding balance of LKR ${Math.abs(netBalanceLkr).toLocaleString('en-US', { minimumFractionDigits: 2 })} to ${inter.name}`;
-    } else if (netBalanceLkr > 0.01) {
-      status = "Intermediary Holds Surplus";
-      actionInstruction = `Surplus of LKR ${netBalanceLkr.toLocaleString('en-US', { minimumFractionDigits: 2 })} held by ${inter.name} for upcoming tranches`;
-    }
-
-    return {
-      id: inter.id,
-      name: inter.name,
-      country: inter.country,
-      operatingCurrency: inter.operatingCurrency,
-      totalCashGivenLkr,
-      foreignAmountSettled,
-      totalSettledLkr,
-      netBalanceLkr,
-      status,
-      actionInstruction,
-      advancesCount: advances.length,
-      settlementsCount: payments.length
-    };
-  });
+  const intermediariesSummary = summarizeIntermediaries(shipment);
 
   const totalOwedToIntermediariesLkr = round2(
     intermediariesSummary.reduce((sum, i) => sum + (i.netBalanceLkr < 0 ? Math.abs(i.netBalanceLkr) : 0), 0)
@@ -371,7 +335,7 @@ function calculateItemOwnershipSummary(shipment) {
     const overpaymentLkr = isAnujaya ? anujayaOverpaymentLkr : globalOverpaymentLkr;
     const pct = isAnujaya ? anujayaProgressPct : globalProgressPct;
     const isFullySettled = remainingLkr <= 0;
-    const effectiveRatio = totalSupplierCostLkr > 0 ? Math.round((targetLkr / totalSupplierCostLkr) * 10000) / 10000 : (Number(p.agreedRatio) || 0.5);
+    const effectiveRatio = totalSupplierCostLkr > 0 ? Math.round((targetLkr / totalSupplierCostLkr) * 10000) / 10000 : (Number(p.agreedRatio ?? 0.5));
 
     return {
       partnerId: p.partnerId,
@@ -399,7 +363,7 @@ function calculateItemOwnershipSummary(shipment) {
     (shipment.customsExpenses || []).reduce((sum, c) => sum + (Number(c.estimatedLkr) || 0), 0)
   );
   const totalCustomsActual = round2(
-    (shipment.customsExpenses || []).reduce((sum, c) => sum + (Number(c.actualLkr || c.estimatedLkr) || 0), 0)
+    (shipment.customsExpenses || []).reduce((sum, c) => sum + Number(c.actualLkr ?? (c.status === 'Paid' ? c.estimatedLkr : 0) ?? 0), 0)
   );
   const actualLandedCostTotalLkr = round2(
     totalSupplierCostLkr + (totalCustomsActual > 0 ? totalCustomsActual : estimatedTaxTotalLkr)
@@ -532,7 +496,7 @@ function calculateShipmentFinancialSummary(shipment) {
   const totalIntermediaryCashGiven = round2((shipment.intermediaryAdvances || []).reduce((sum, a) => sum + (Number(a.amountLkr) || 0), 0));
   const totalCustomsPaidByUs = round2((shipment.customsExpenses || [])
     .filter(c => c.status === 'Paid' && (c.paidBy === 'Our Company' || !c.paidBy))
-    .reduce((sum, c) => sum + (Number(c.actualLkr || c.estimatedLkr) || 0), 0));
+    .reduce((sum, c) => sum + Number(c.actualLkr ?? (c.status === 'Paid' ? c.estimatedLkr : 0) ?? 0), 0));
 
   const ourTotalDirectCashOutlay = round2(totalIntermediaryCashGiven + totalCustomsPaidByUs);
   const ourNetCashContributedLkr = round2(Math.max(0, totalSettledToChinaLkr - totalReceivedFromGlobal));
@@ -546,7 +510,7 @@ function calculateShipmentFinancialSummary(shipment) {
 
   // 4. Partner 50/50 Breakdown
   const partnersSummary = (shipment.partners || []).map(p => {
-    const ratio = Number(p.agreedRatio) || 0.50;
+    const ratio = Number(p.agreedRatio ?? 0.50);
     const targetLkr = round2(totalBudgetLkr * ratio);
     const actualPaidLkr = p.name.includes("Global") ? totalReceivedFromGlobal : ourNetCashContributedLkr;
     const remainingLkr = round2(Math.max(0, targetLkr - actualPaidLkr));
@@ -571,40 +535,7 @@ function calculateShipmentFinancialSummary(shipment) {
   });
 
   // 5. Intermediaries Reconciliation
-  const intermediariesSummary = (shipment.intermediaries || []).map(inter => {
-    const advances = (shipment.intermediaryAdvances || []).filter(a => a.intermediaryId === inter.id || (a.intermediaryName && a.intermediaryName.toLowerCase().includes(inter.name.toLowerCase())));
-    const totalCashGivenLkr = round2(advances.reduce((sum, a) => sum + (Number(a.amountLkr) || 0), 0));
-
-    const payments = confirmedPayments.filter(p => p.intermediaryId === inter.id || (p.intermediaryName && p.intermediaryName.toLowerCase().includes(inter.name.toLowerCase())));
-    const totalSettledLkr = round2(payments.reduce((sum, p) => sum + (Number(p.settledLkr) || 0), 0));
-    const foreignAmountSettled = round2(payments.reduce((sum, p) => sum + (Number(p.foreignAmount) || 0), 0));
-    const netBalanceLkr = round2(totalCashGivenLkr - totalSettledLkr);
-
-    let status = "Balanced";
-    let actionInstruction = "Account is balanced and reconciled.";
-    if (netBalanceLkr < -0.01) {
-      status = "We Owe Intermediary";
-      actionInstruction = `Company must pay outstanding balance of LKR ${Math.abs(netBalanceLkr).toLocaleString('en-US', { minimumFractionDigits: 2 })} to ${inter.name}`;
-    } else if (netBalanceLkr > 0.01) {
-      status = "Intermediary Holds Surplus";
-      actionInstruction = `Surplus of LKR ${netBalanceLkr.toLocaleString('en-US', { minimumFractionDigits: 2 })} held by ${inter.name} for upcoming tranches`;
-    }
-
-    return {
-      id: inter.id,
-      name: inter.name,
-      country: inter.country,
-      operatingCurrency: inter.operatingCurrency,
-      totalCashGivenLkr,
-      foreignAmountSettled,
-      totalSettledLkr,
-      netBalanceLkr,
-      status,
-      actionInstruction,
-      advancesCount: advances.length,
-      settlementsCount: payments.length
-    };
-  });
+  const intermediariesSummary = summarizeIntermediaries(shipment);
 
   const totalOwedToIntermediariesLkr = round2(intermediariesSummary.reduce((sum, i) => {
     return sum + (i.netBalanceLkr < 0 ? Math.abs(i.netBalanceLkr) : 0);
@@ -612,7 +543,7 @@ function calculateShipmentFinancialSummary(shipment) {
 
   // 6. Customs & Actual Landed Cost
   const totalCustomsEstimated = round2((shipment.customsExpenses || []).reduce((sum, c) => sum + (Number(c.estimatedLkr) || 0), 0));
-  const totalCustomsActual = round2((shipment.customsExpenses || []).reduce((sum, c) => sum + (Number(c.actualLkr || c.estimatedLkr) || 0), 0));
+  const totalCustomsActual = round2((shipment.customsExpenses || []).reduce((sum, c) => sum + Number(c.actualLkr ?? (c.status === 'Paid' ? c.estimatedLkr : 0) ?? 0), 0));
   const actualLandedCostTotalLkr = round2((fobUsd * budgetUsdRate) + totalCustomsActual);
   const landedCostPerUnitAvgLkr = shipment.totalUnits > 0 ? Math.round(actualLandedCostTotalLkr / shipment.totalUnits) : 0;
 
@@ -652,6 +583,55 @@ function calculateShipmentFinancialSummary(shipment) {
     isInventoryFullySynced,
     reviewFlagsCount: (shipment.historicalReviewFlags || []).filter(f => f.status === 'Open').length
   };
+}
+
+function summarizeIntermediaries(shipment) {
+  const intermediaries = shipment.intermediaries || [];
+  const normalize = value => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const uniqueNames = new Map();
+  for (const intermediary of intermediaries) {
+    const key = normalize(intermediary.name);
+    if (key) uniqueNames.set(key, uniqueNames.has(key) ? null : intermediary.id);
+  }
+  const matches = (item, intermediary) => item.intermediaryId
+    ? item.intermediaryId === intermediary.id
+    : uniqueNames.get(normalize(item.intermediaryName)) === intermediary.id;
+  return intermediaries.map(inter => {
+    const advances = (shipment.intermediaryAdvances || []).filter(item => matches(item, inter));
+    const relatedPayments = (shipment.supplierPayments || []).filter(item => matches(item, inter));
+    const payments = relatedPayments.filter(item => item.status === 'Confirmed');
+    const totalCashGivenLkr = round2(advances.reduce((sum, item) => sum + Number(item.amountLkr ?? 0), 0));
+    const totalSettledLkr = round2(payments.reduce((sum, p) => sum + (Number(p.settledLkr) || 0), 0));
+    const foreignAmountSettled = round2(payments.reduce((sum, p) => sum + (Number(p.foreignAmount) || 0), 0));
+    const netBalanceLkr = round2(totalCashGivenLkr - totalSettledLkr);
+
+    let status = "Balanced";
+    let actionInstruction = "Account is balanced and reconciled.";
+    if (netBalanceLkr < -0.01) {
+      status = "We Owe Intermediary";
+      actionInstruction = `Company must pay outstanding balance of LKR ${Math.abs(netBalanceLkr).toLocaleString('en-US', { minimumFractionDigits: 2 })} to ${inter.name}`;
+    } else if (netBalanceLkr > 0.01) {
+      status = "Intermediary Holds Surplus";
+      actionInstruction = `Surplus of LKR ${netBalanceLkr.toLocaleString('en-US', { minimumFractionDigits: 2 })} held by ${inter.name} for upcoming tranches`;
+    }
+
+    return {
+      id: inter.id,
+      name: inter.name,
+      country: inter.country,
+      operatingCurrency: inter.operatingCurrency,
+      totalCashGivenLkr,
+      foreignAmountSettled,
+      totalSettledLkr,
+      netBalanceLkr,
+      status,
+      actionInstruction,
+      advanceIds: advances.map(item => item.id),
+      paymentIds: relatedPayments.map(item => item.id),
+      advancesCount: advances.length,
+      settlementsCount: payments.length
+    };
+  });
 }
 
 module.exports = {

@@ -335,57 +335,54 @@ export function LocalReportsAnalytics({
 
   // ================= 5. MACHINE UTILIZATION REPORT =================
   const machineUtilizationData = useMemo(() => {
-    // 1. Gather all machines across yard master inventory
-    const yardMachinesList = (machines || []).map(m => ({
-      ...m,
+    const yardMachinesList = (machines || []).map(machine => ({
+      ...machine,
       source: 'YARD',
-      status: m.status || 'Available'
+      total: Number(machine.totalYardStock ?? 0),
+      deployed: Number(machine.onRentCount ?? 0),
+      available: Number(machine.availableInYard ?? 0)
     }));
 
-    // 2. Gather partner sub-leased machines actively deployed with customers
     const partnerMachinesList = [];
-    (customers || []).forEach(c => {
-      (c.rentals || []).forEach(r => {
-        if (r.isPartnerMachine || r.partnerId) {
+    for (const customer of customers || []) {
+      for (const rental of customer.rentals || []) {
+        if (rental.isPartnerMachine || rental.partnerId) {
           partnerMachinesList.push({
-            id: r.machineId,
-            machineCode: r.machineCode || r.partnerMachineCode,
+            id: rental.machineId,
+            machineCode: rental.machineCode || rental.partnerMachineCode,
             brand: 'Partner Fleet',
-            model: r.model,
-            category: r.category || 'Sewing Machine',
-            serialNumber: r.serialNumber,
-            status: r.status === 'Returned' ? 'Returned' : 'Rented',
-            customerName: c.name,
-            customerCode: c.code,
-            rentRate: r.rentRate,
+            model: rental.model,
+            category: rental.category || 'Sewing Machine',
+            serialNumber: rental.serialNumber,
+            status: rental.status === 'Returned' ? 'Returned' : 'Rented',
+            customerName: customer.name,
+            customerCode: customer.code,
+            rentRate: rental.rentRate,
             source: 'PARTNER'
           });
         }
-      });
-    });
+      }
+    }
 
-    // 3. Count machines by status in Yard
-    const totalYardUnits = yardMachinesList.length;
-    const rentedYardUnits = yardMachinesList.filter(m => m.status === 'Rented').length;
-    const availableYardUnits = yardMachinesList.filter(m => m.status === 'Available').length;
-    const maintenanceYardUnits = yardMachinesList.filter(m => m.status === 'Maintenance').length;
+    const deployedPartners = partnerMachinesList.filter(machine => machine.status === 'Rented');
+    const totalYardUnits = yardMachinesList.reduce((sum, machine) => sum + machine.total, 0);
+    const rentedYardUnits = yardMachinesList.reduce((sum, machine) => sum + machine.deployed, 0);
+    const availableYardUnits = yardMachinesList.reduce((sum, machine) => sum + machine.available, 0);
+    const maintenanceYardUnits = yardMachinesList.filter(machine => machine.condition === 'Under Repair')
+      .reduce((sum, machine) => sum + machine.available, 0);
 
-    // Total enterprise fleet = yard units + partner deployed units
-    const totalFleetUnits = totalYardUnits + partnerMachinesList.length;
-    const totalDeployedUnits = rentedYardUnits + partnerMachinesList.filter(p => p.status === 'Rented').length;
+    const totalFleetUnits = totalYardUnits + deployedPartners.length;
+    const totalDeployedUnits = rentedYardUnits + deployedPartners.length;
     const overallUtilizationRate = totalFleetUnits > 0 ? Math.round((totalDeployedUnits / totalFleetUnits) * 100) : 0;
 
-    // Breakdown by Category
     const categoryMap = {};
-    [...yardMachinesList, ...partnerMachinesList].forEach(m => {
-      const cat = m.category || 'Standard Sewing Machine';
-      if (!categoryMap[cat]) {
-        categoryMap[cat] = { category: cat, total: 0, deployed: 0, available: 0 };
-      }
-      categoryMap[cat].total++;
-      if (m.status === 'Rented') categoryMap[cat].deployed++;
-      else categoryMap[cat].available++;
-    });
+    for (const machine of [...yardMachinesList, ...deployedPartners]) {
+      const category = machine.category || 'Standard Sewing Machine';
+      const row = categoryMap[category] ??= { category, total: 0, deployed: 0, available: 0 };
+      row.total += machine.total ?? 1;
+      row.deployed += machine.deployed ?? 1;
+      row.available += machine.available ?? 0;
+    }
 
     const categoryBreakdown = Object.values(categoryMap).map(c => ({
       ...c,

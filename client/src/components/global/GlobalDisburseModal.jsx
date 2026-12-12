@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
 import { X, Scale, CheckCircle2 } from 'lucide-react';
 
-export function GlobalDisburseModal({ 
+export function GlobalDisburseModal(props) {
+  return props.isOpen ? <GlobalDisburseModalContent {...props} /> : null;
+}
+
+function GlobalDisburseModalContent({
   isOpen, 
   mode = 'ADD', 
   initialData = null, 
@@ -10,7 +14,6 @@ export function GlobalDisburseModal({
   onSubmit, 
   onSave 
 }) {
-  if (!isOpen) return null;
 
   const activeDisbursement = initialData || disbursement;
   const effectiveMode = (activeDisbursement && activeDisbursement.id) ? 'EDIT' : (mode || 'ADD');
