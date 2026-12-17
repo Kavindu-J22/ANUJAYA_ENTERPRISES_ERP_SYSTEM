@@ -7,6 +7,7 @@ require('../models/AdminAuth');
 require('../models/ChinaOperationalExpense');
 require('../models/ChinaCustomerOrder');
 require('../models/ChinaInvoiceRevision');
+require('../models/spareParts');
 
 async function main() {
   if (!await connectDB()) throw new Error('MongoDB unavailable.');

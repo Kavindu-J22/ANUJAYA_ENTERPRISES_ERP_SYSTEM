@@ -35,12 +35,16 @@ function validateNewPassword(password) {
   return '';
 }
 
+import { SpareAccounts } from '../spareParts/SpareAccounts';
+
 export function CompanySettings({
   currentUser,
   localConfig,
   globalConfig,
   onSettingsUpdated,
   onPasswordChanged,
+  showSpareAccounts = false,
+  dataStale = false,
   addToast
 }) {
   const isAdmin = currentUser?.role === 'ADMIN';
@@ -240,6 +244,8 @@ return (
         <span>Admin Exclusive Access</span>
       </div>
     </div>
+
+    {isAdmin && showSpareAccounts && <SpareAccounts readOnly={dataStale} />}
 
     {/* Security & Password Management Section */}
     <section className="glass-card rounded-3xl p-6 sm:p-8 border border-emerald-500/30 shadow-xl space-y-6">

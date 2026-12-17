@@ -1,4 +1,8 @@
-# React + Vite
+# ERP frontend
+
+See [Spare Parts Inventory and POS](../docs/SPARE_PARTS_SYSTEM.md) for the Local Admin and cashier workflows. The [deployment guide](../docs/PRODUCTION_DEPLOYMENT_AND_ROLLBACK.md) covers the paired API and frontend release.
+
+## React + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 

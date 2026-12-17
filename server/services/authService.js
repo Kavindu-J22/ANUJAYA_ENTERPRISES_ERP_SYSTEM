@@ -355,6 +355,8 @@ async function requireAuth(req, res, next) {
           message: 'Your session has been invalidated. Please log in with your current password.'
         });
       }
+    // Legacy ERP routes accept only their existing roles. Spare Parts has a separate,
+    // yard-scoped session guard and cannot pass this allowlist.
     } else if (payload.role !== 'PARTNER') {
       return res.status(401).json({ success: false, message: SESSION_IDLE_OR_INVALID_MSG });
     }
