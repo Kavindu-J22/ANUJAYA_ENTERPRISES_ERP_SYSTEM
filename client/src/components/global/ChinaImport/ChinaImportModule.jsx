@@ -20,6 +20,9 @@ import { api } from '../../../services/api';
 
 // Subcomponents
 import { ChinaDashboardTab } from './ChinaDashboardTab';
+import { ChinaOperationalExpensesTab } from './ChinaOperationalExpensesTab';
+import { ChinaCustomerOrdersTab } from './ChinaCustomerOrdersTab';
+import { ChinaProfitReport } from './ChinaProfitReport';
 import { ChinaShipmentItemsTab } from './ChinaShipmentItemsTab';
 import { ChinaPartnerFundingTab } from './ChinaPartnerFundingTab';
 import { ChinaSupplierPaymentsTab } from './ChinaSupplierPaymentsTab';
@@ -36,7 +39,8 @@ import { RecordCustomsExpenseModal } from './RecordCustomsExpenseModal';
 import { NewShipmentModal } from './NewShipmentModal';
 import { ChinaPrintableReportModal } from './ChinaPrintableReportModal';
 
-export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachines, dataStale, machines }) {
+export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachines, dataStale, machines, sales,
+  clients, rate, company, expenses, initialOrderId, onOrderViewed }) {
   const [shipments, setShipments] = useState([]);
   const [selectedShipmentId, setSelectedShipmentId] = useState('');
   const [loading, setLoading] = useState(true);
@@ -47,7 +51,7 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
     setShipments(previous => previous.map(shipment =>
       shipment.id === id && (incoming.__v ?? 0) >= (shipment.__v ?? 0) ? incoming : shipment));
   };
-  const [activeSubTab, setActiveSubTab] = useState('dashboard');
+  const [activeSubTab, setActiveSubTab] = useState(initialOrderId ? 'orders' : 'dashboard');
 
   // Modal Open States
   const [isNewShipmentModalOpen, setIsNewShipmentModalOpen] = useState(false);
@@ -542,8 +546,21 @@ export function ChinaImportModule({ currentUser, addToast, onRefreshGlobalMachin
         </button>
       </div>
 
-      {/* Main Tab Render Area */}
-      {activeShipment ? (
+      <div className="flex flex-wrap gap-2" aria-label="China operations">
+        {[['expenses', 'Operational Expenses'], ['orders', 'Customer Orders']].map(([id, label]) =>
+          <button key={id} type="button" aria-pressed={activeSubTab === id}
+            className={`rounded-xl border border-carbon-700 px-4 py-2 text-sm font-bold ${activeSubTab === id ? 'bg-sky-700 text-white' : 'bg-carbon-900 text-slate-300'}`}
+            onClick={() => setActiveSubTab(id)}>{label}</button>)}
+      </div>
+      {activeSubTab === 'dashboard' &&
+        <ChinaProfitReport compact sales={sales} machines={machines} expenses={expenses} rate={rate} />}
+      {activeSubTab === 'expenses' ? (
+        <ChinaOperationalExpensesTab shipments={shipments} machines={machines} sales={sales} rate={rate}
+          addToast={addToast} refresh={onRefreshGlobalMachines} readOnly={dataStale} />
+      ) : activeSubTab === 'orders' ? (
+        <ChinaCustomerOrdersTab machines={machines} sales={sales} clients={clients} company={company} addToast={addToast}
+          refresh={onRefreshGlobalMachines} readOnly={dataStale} initialOrderId={initialOrderId} onOrderViewed={onOrderViewed} />
+      ) : activeShipment ? (
         <div>
           {activeSubTab === 'dashboard' && (
             <ChinaDashboardTab

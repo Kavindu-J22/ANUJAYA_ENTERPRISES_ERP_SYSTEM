@@ -115,17 +115,20 @@ async function runMutation(scope, payload, context, work, { requireKey = false, 
   }
 }
 
-async function lockLocalInventory(session) {
+async function lockRecord(id, session, message) {
   try {
-    await Record.updateOne({ _id: 'lock:local-inventory' }, { $inc: { revision: 1 } }, { upsert: true, session });
+    await Record.updateOne({ _id: id }, { $inc: { revision: 1 } }, { upsert: true, session });
   } catch (error) {
-    if (error.code === 11000) fail(409, 'Inventory changed concurrently. Please retry.');
+    if (error.code === 11000) fail(409, message);
     throw error;
   }
 }
+
+const lockLocalInventory = session => lockRecord('lock:local-inventory', session, 'Inventory changed concurrently. Please retry.');
+const lockChinaCosts = session => lockRecord('lock:china-costs', session, 'China costs changed concurrently. Please retry.');
 
 function getAuditEvents(limit) {
   return Record.find({ movement: { $exists: true } }).sort({ at: -1 }).limit(limit).lean();
 }
 
-module.exports = { getAuditEvents, fail, numeric, cleanFields, modelFields, transaction, runMutation, lockLocalInventory };
+module.exports = { getAuditEvents, fail, numeric, cleanFields, modelFields, transaction, runMutation, lockLocalInventory, lockChinaCosts };

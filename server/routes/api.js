@@ -3,7 +3,8 @@ const router = express.Router();
 const store = require('../data/store');
 const { getDbStatus, isMongoConnected, isDatabaseError, databaseUnavailable } = require('../config/db');
 const { randomUUID } = require('node:crypto');
-const { fail, numeric, modelFields, cleanFields, runMutation, transaction } = require('../services/integrity');
+const { fail, numeric, modelFields, cleanFields, runMutation, transaction, lockChinaCosts } = require('../services/integrity');
+const chinaExpenses = require('../services/chinaOperationalExpenses');
 const ChinaShipment = require('../models/ChinaShipment');
 const { verifyChinaItemSku, withSummary } = require('../services/chinaInventory');
 
@@ -49,6 +50,8 @@ const {
   loginRateLimiter,
   passwordChangeRateLimiter
 } = require('../services/authService');
+
+require('./chinaOperations')(router, respondError, mutationContext);
 
 // ================= AUTHENTICATION =================
 router.post('/auth/login', loginRateLimiter, async (req, res) => {
@@ -180,7 +183,14 @@ router.get(['/system/status', '/system/readiness'], async (req, res) => {
 // ================= GLOBAL PATH: MACHINERY MASTER (GLOBAL WAREHOUSE) =================
 router.get('/global/inventory', requireAuth, async (req, res) => {
   try {
-    res.json(await store.getGlobalInventory());
+    const inventory = await store.getGlobalInventory();
+    if (req.user.role === 'PARTNER') {
+      const { expenseTotals } = await import('../../client/src/utils/chinaFinance.js');
+      const rows = await chinaExpenses.list();
+      const { categories, ...totals } = expenseTotals(rows);
+      inventory.expenseTotals = totals;
+    }
+    res.json(inventory);
   } catch (error) {
     respondError(res, error);
   }
@@ -632,11 +642,15 @@ router.get('/system/export-audit', requireAuth, requireAdmin, async (req, res) =
   try {
     const [
       globalMachines, globalSales, globalDisbursements, globalConfig,
-      localMachines, localCustomers, localPayments, localPartners, localExpenses, localConfig, integrityEvents
+      localMachines, localCustomers, localPayments, localPartners, localExpenses, localConfig, integrityEvents,
+      operationalExpenses, customerOrders, invoiceRevisions
     ] = await Promise.all([
       store.getGlobalMachines(), store.getGlobalSales(), store.getGlobalDisbursements(), store.getGlobalConfig(),
       store.getLocalMachines(), store.getLocalCustomers(), store.getLocalPayments(), store.getLocalPartners(),
-      store.getLocalExpenses(), store.getLocalConfig(), store.getIntegrityEvents()
+      store.getLocalExpenses(), store.getLocalConfig(), store.getIntegrityEvents(),
+      chinaExpenses.list(),
+      require('../services/chinaCustomerOrders').list({}, true),
+      require('../models/ChinaInvoiceRevision').find().lean()
     ]);
 
     res.json({
@@ -647,7 +661,8 @@ router.get('/system/export-audit', requireAuth, requireAdmin, async (req, res) =
         machines: globalMachines,
         sales: globalSales,
         disbursements: globalDisbursements,
-        config: globalConfig
+        config: globalConfig,
+        operationalExpenses, customerOrders, invoiceRevisions
       },
       integrityEvents,
       localRentalModule: {
@@ -777,6 +792,13 @@ for (const [path, ledger] of Object.entries(shipmentLedgers)) {
             fail(400, 'Intermediary is not registered on this shipment.');
           }
           const records = shipment[ledger.field] || [];
+          if (['supplierPayments', 'customsExpenses'].includes(ledger.field)) {
+            await lockChinaCosts(session);
+            if (action !== 'DELETE') {
+              const prior = records.find(record => record.id === req.params.recordId);
+              await chinaExpenses.ensureShipmentCostDistinct(id, { ...prior, ...update }, session);
+            }
+          }
           let write;
           let arrayFilters;
           let recordId = req.params.recordId;

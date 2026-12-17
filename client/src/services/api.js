@@ -144,6 +144,12 @@ async function req(url, options = {}) {
   return request;
 }
 
+function chinaPath(kind, filters = {}, path = '') {
+  const resource = kind === 'expenses' ? 'china-operational-expenses' : 'china-customer-orders';
+  const params = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
+  return `${API_BASE}/global/${resource}${path}${params.size ? '?' + params : ''}`;
+}
+
 const invalidData = { success: false, error: 'Unexpected response from the ERP API.' };
 function ensureArray(res) {
   return res.success && !Array.isArray(res.data) ? invalidData : res;
@@ -203,6 +209,21 @@ export const api = {
   },
 
   // Global: Machines
+  async getChinaOperationalExpenses(filters = {}) { return ensureArray(await req(chinaPath('expenses', filters))); },
+  async getChinaExpenseSummary(filters = {}) { return ensureObject(await req(chinaPath('expenses', filters, '/summary'))); },
+  async getChinaCustomerOrders(filters = {}) { return ensureArray(await req(chinaPath('orders', filters))); },
+  async getChinaOrderSummary(filters = {}) { return ensureObject(await req(chinaPath('orders', filters, '/summary'))); },
+  async getChinaOperationalExpense(id) { return ensureObject(await req(chinaPath('expenses', {}, '/' + encodeURIComponent(id)))); },
+  async getChinaCustomerOrder(id) { return ensureObject(await req(chinaPath('orders', {}, '/' + encodeURIComponent(id)))); },
+  async getChinaOrderInvoice(id) { return ensureObject(await req(chinaPath('orders', {}, '/' + encodeURIComponent(id) + '/invoice'))); },
+  async writeChinaRecord(kind, action, body, id) {
+    const methods = { create: 'POST', edit: 'PUT', void: 'DELETE', delete: 'DELETE' };
+    const suffixes = { pay: 'payments', restore: 'restore', approve: 'approve', revise: 'revise', cancel: 'cancel' };
+    const path = (id ? '/' + encodeURIComponent(id) : '') + (suffixes[action] ? '/' + suffixes[action] : '');
+    return ensureObject(await req(chinaPath(kind, {}, path), {
+      method: methods[action] || 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }));
+  },
   async getGlobalInventory() { return ensureObject(await req(`${API_BASE}/global/inventory`)); },
   async getGlobalMachines() { return ensureArray(await req(`${API_BASE}/global/machines`)); },
   async getMachineOwnershipRules() { return ensureArray(await req(`${API_BASE}/global/machine-ownership-rules`)); },

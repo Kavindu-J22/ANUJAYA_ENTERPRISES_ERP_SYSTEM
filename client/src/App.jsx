@@ -41,6 +41,9 @@ import { GlobalMachineModal } from './components/global/GlobalMachineModal';
 import { GlobalDisburseModal } from './components/global/GlobalDisburseModal';
 import { GlobalClientModal } from './components/global/GlobalClientModal';
 import { ChinaImportModule } from './components/global/ChinaImport/ChinaImportModule';
+import { ChinaOrderInvoice } from './components/global/ChinaImport/ChinaCustomerOrdersTab';
+import { ChinaProfitReport } from './components/global/ChinaImport/ChinaProfitReport';
+import { expenseTotals } from './utils/chinaFinance';
 
 // Local Components & Modals
 import { LocalDashboard } from './components/local/LocalDashboard';
@@ -123,6 +126,19 @@ export default function App() {
   const [machineOwnershipRules, setMachineOwnershipRules] = useState([]);
   const [globalClients, setGlobalClients] = useState([]);
   const [globalSales, setGlobalSales] = useState([]);
+  const [chinaExpenses, setChinaExpenses] = useState([]);
+  const [partnerExpenseTotals, setPartnerExpenseTotals] = useState(null);
+  const [linkedOrderId, setLinkedOrderId] = useState(null);
+  const [chinaInvoice, setChinaInvoice] = useState(null);
+  const invoiceSequence = useRef(0);
+  const clearLinkedOrder = useCallback(() => setLinkedOrderId(null), []);
+  const clearChinaSession = useCallback(() => {
+    invoiceSequence.current++;
+    setChinaInvoice(null);
+    setLinkedOrderId(null);
+    setChinaExpenses([]);
+    setPartnerExpenseTotals(null);
+  }, []);
   const [globalDisbursements, setGlobalDisbursements] = useState([]);
   const [globalConfig, setGlobalConfig] = useState({ usdRate: 330, openingCapitalReserve: 15000000 });
 
@@ -249,7 +265,8 @@ export default function App() {
           lExpRes,
           lConfigRes,
           alertsRes,
-          logsRes
+          logsRes,
+          expensesRes
         ] = await Promise.all([
           api.getGlobalInventory(),
           api.getMachineOwnershipRules(),
@@ -263,15 +280,18 @@ export default function App() {
           api.getLocalExpenses(),
           api.getLocalConfig(),
           api.getAlertsOverview(),
-          api.getAlertLogs()
+          api.getAlertLogs(),
+          api.getChinaOperationalExpenses()
         ]);
 
         if (!isCurrent()) return;
         requireSnapshot(inventory, gOwnershipRes, gDisburseRes, gConfigRes, gClientsRes,
-          lMachinesRes, lCustRes, lPayRes, lPartRes, lExpRes, lConfigRes, alertsRes, logsRes);
+          lMachinesRes, lCustRes, lPayRes, lPartRes, lExpRes, lConfigRes, alertsRes, logsRes, expensesRes);
         if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
           throw new Error('Invalid inventory snapshot.');
         }
+        setChinaExpenses(expensesRes.data);
+        setPartnerExpenseTotals(null);
         setGlobalMachines(inventory.data.machines);
         if (gOwnershipRes && gOwnershipRes.success) setMachineOwnershipRules(gOwnershipRes.data);
         setGlobalSales(inventory.data.sales);
@@ -314,6 +334,8 @@ export default function App() {
         if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
           throw new Error('Invalid inventory snapshot.');
         }
+        setChinaExpenses([]);
+        setPartnerExpenseTotals(inventory.data.expenseTotals || null);
         setGlobalMachines(inventory.data.machines);
         if (gOwnershipRes && gOwnershipRes.success) setMachineOwnershipRules(gOwnershipRes.data);
         setGlobalSales(inventory.data.sales);
@@ -360,6 +382,7 @@ export default function App() {
       sessionStorage.removeItem('consortium_erp_path');
       localStorage.removeItem('consortium_erp_user');
       localStorage.removeItem('consortium_erp_path');
+      clearChinaSession();
       setCurrentUser(null);
       setActiveGlobalTab('dashboard');
       setActiveLocalTab('dashboard');
@@ -369,7 +392,7 @@ export default function App() {
       });
     });
     return () => api.setUnauthorizedHandler(null);
-  }, []);
+  }, [clearChinaSession]);
 
   // Enforce partner role strictly to global path and block direct/manual access to Admin-only views or URLs
   useEffect(() => {
@@ -452,6 +475,7 @@ export default function App() {
   const handleLogout = () => {
     api.logout().catch(() => {});
     api.clearAuthToken();
+    clearChinaSession();
     setCurrentUser(null);
     setActiveGlobalTab('dashboard');
     setActiveLocalTab('dashboard');
@@ -468,6 +492,7 @@ export default function App() {
     sessionStorage.removeItem('consortium_erp_path');
     localStorage.removeItem('consortium_erp_user');
     localStorage.removeItem('consortium_erp_path');
+    clearChinaSession();
     setCurrentUser(null);
     setActiveGlobalTab('dashboard');
     setActiveLocalTab('dashboard');
@@ -502,6 +527,23 @@ export default function App() {
     }
   };
 
+  async function printGlobalInvoice(saleOrId) {
+    const sale = typeof saleOrId === 'string' ? globalSales.find(row => row.id === saleOrId) : saleOrId;
+    if (!sale) return;
+    const request = ++invoiceSequence.current;
+    if (!sale.sourceOrderId) {
+      setChinaInvoice(null);
+      setGlobalTaxInvoiceData({ sale, machine: globalMachines.find(machine => machine.id === sale.machineId) });
+      return;
+    }
+    if (currentUser?.role !== 'ADMIN') return;
+    const token = api.getAuthToken();
+    const response = await api.getChinaOrderInvoice(sale.sourceOrderId);
+    if (request !== invoiceSequence.current || token !== api.getAuthToken()) return;
+    if (response.success) setChinaInvoice(response.data);
+    else addToast(response.error, 'error');
+  }
+
   // ================= GLOBAL METRICS CALCULATIONS =================
   const globalMetrics = useMemo(() => {
     const usdRate = globalConfig.usdRate || 330;
@@ -510,7 +552,8 @@ export default function App() {
     let totalTaxes = 0;
     let totalPaidRevenue = 0;
     let pendingReceivables = 0;
-    let pendingInvoices = 0;
+    const openInvoices = new Set();
+    const invoiceIds = new Set();
     let totalUnitsSold = 0;
 
     let profitAnujaya = 0;
@@ -560,13 +603,16 @@ export default function App() {
 
       totalPaidRevenue += paid;
       pendingReceivables += due;
-      if (s.paymentStatus !== 'PAID' || due > 0) {
-        pendingInvoices += 1;
-      }
+      const invoiceId = s.orderInvoiceNo || s.id;
+      invoiceIds.add(invoiceId);
+      if (s.paymentStatus !== 'PAID' || due > 0) openInvoices.add(invoiceId);
     });
 
     const grossProfit = totalRevenue - totalCost;
-    const netProfit = grossProfit;
+    const operating = partnerExpenseTotals || expenseTotals(chinaExpenses);
+    const netProfit = grossProfit - operating.incurred;
+    profitAnujaya -= operating.anujaya;
+    profitGlobal -= operating.global;
     const partnerShare = netProfit * 0.5;
 
     // Disbursements by partner (X = Anujaya, Y = Global)
@@ -602,7 +648,7 @@ export default function App() {
     const inventoryValuation = remainingStockValuation;
     const marginPct = totalRevenue > 0 ? ((netProfit / totalRevenue) * 100).toFixed(1) : "0.0";
     const soldPct = totalFleetCapacity > 0 ? ((totalUnitsSold / totalFleetCapacity) * 100).toFixed(1) : "0.0";
-    const cashReserve = (globalConfig.openingCapitalReserve || 15000000) + totalPaidRevenue - totalDisbursed;
+    const cashReserve = (globalConfig.openingCapitalReserve || 15000000) + totalPaidRevenue - totalDisbursed - operating.cashPaid;
 
     return {
       grossRevenue: totalRevenue,
@@ -628,7 +674,9 @@ export default function App() {
       inventoryValuation,
       totalReceivables: pendingReceivables,
       pendingReceivables,
-      pendingInvoices,
+      pendingInvoices: openInvoices.size,
+      invoiceCount: invoiceIds.size,
+      operating,
       drawAnujaya,
       drawGlobal,
       totalDisbursed,
@@ -641,7 +689,7 @@ export default function App() {
       cashReserve,
       totalPaidRevenue
     };
-  }, [globalSales, globalMachines, globalConfig, globalDisbursements]);
+  }, [globalSales, globalMachines, globalConfig, globalDisbursements, chinaExpenses, partnerExpenseTotals]);
 
   const globalBrandBreakdown = useMemo(() => {
     const brands = new Map();
@@ -1662,7 +1710,7 @@ export default function App() {
                       <span>Sales & Invoices</span>
                     </div>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-carbon-800 border border-carbon-700 text-amber-300 font-bold">
-                      {(globalSales || []).filter(s => !s.cancelled).length}
+                      {globalMetrics.invoiceCount}
                     </span>
                   </button>
 
@@ -1943,6 +1991,8 @@ export default function App() {
           {hasSnapshot && (isGlobal ? (
             // ================= GLOBAL PATH VIEWS =================
             <div>
+              {activeGlobalTab === 'dashboard' && currentUser?.role === 'ADMIN' &&
+                <ChinaProfitReport sales={globalSales} machines={globalMachines} expenses={chinaExpenses} rate={globalConfig.usdRate || 330} />}
               {activeGlobalTab === 'dashboard' && (
                 <GlobalDashboard
                   metrics={globalMetrics}
@@ -1950,15 +2000,7 @@ export default function App() {
                   brandBreakdown={globalBrandBreakdown}
                   onOpenSaleModal={() => { setSelectedGlobalSale(null); setIsGlobalSaleModalOpen(true); }}
                   onOpenMachineModal={() => { setSelectedGlobalMachine(null); setIsGlobalMachineModalOpen(true); }}
-                  onPrintInvoice={(saleItem) => {
-                    const saleObj = typeof saleItem === 'string'
-                      ? globalSales.find(s => s.id === saleItem)
-                      : saleItem;
-                    if (saleObj) {
-                      const machine = globalMachines.find(m => m.id === saleObj.machineId);
-                      setGlobalTaxInvoiceData({ sale: saleObj, machine });
-                    }
-                  }}
+                  onPrintInvoice={printGlobalInvoice}
                   currentUser={currentUser}
                   currentLang={currentLang}
                   usdRate={globalConfig.usdRate || 330}
@@ -1992,16 +2034,12 @@ export default function App() {
                   onRestoreSale={handleRestoreGlobalSale}
                   onPermanentDeleteSale={handlePermanentDeleteGlobalSale}
                   onMarkFullyPaid={handleMarkGlobalSaleFullyPaid}
-                  onPrintInvoice={(saleItem) => {
-                    const saleObj = typeof saleItem === 'string'
-                      ? globalSales.find(s => s.id === saleItem)
-                      : saleItem;
-                    if (saleObj) {
-                      const machine = globalMachines.find(m => m.id === saleObj.machineId);
-                      setGlobalTaxInvoiceData({ sale: saleObj, machine });
-                    }
-                  }}
+                  onPrintInvoice={printGlobalInvoice}
                   currentUser={currentUser}
+                  onViewOrder={currentUser?.role === 'ADMIN' ? (id) => {
+                    setLinkedOrderId(id);
+                    setActiveGlobalTab('china_import');
+                  } : undefined}
                 />
               )}
 
@@ -2021,15 +2059,7 @@ export default function App() {
                   }}
                   onDeleteClient={handleDeleteGlobalClient}
                   currentUser={currentUser}
-                  onPrintInvoice={(saleItem) => {
-                    const saleObj = typeof saleItem === 'string'
-                      ? globalSales.find(s => s.id === saleItem)
-                      : saleItem;
-                    if (saleObj) {
-                      const machine = globalMachines.find(m => m.id === saleObj.machineId);
-                      setGlobalTaxInvoiceData({ sale: saleObj, machine });
-                    }
-                  }}
+                  onPrintInvoice={printGlobalInvoice}
                 />
               )}
 
@@ -2060,6 +2090,13 @@ export default function App() {
                   onRefreshGlobalMachines={fetchAllData}
                   dataStale={dataStale}
                   machines={globalMachines}
+                  sales={globalSales}
+                  clients={globalClients}
+                  rate={globalConfig.usdRate || 330}
+                  company={localConfig}
+                  expenses={chinaExpenses}
+                  initialOrderId={linkedOrderId}
+                  onOrderViewed={clearLinkedOrder}
                 />
               )}
 
@@ -2381,6 +2418,8 @@ export default function App() {
         onSubmit={handleSaveGlobalDisbursement}
       />
 
+      {chinaInvoice && currentUser?.role === 'ADMIN' &&
+        <ChinaOrderInvoice order={chinaInvoice} company={localConfig} onClose={() => setChinaInvoice(null)} />}
       {globalTaxInvoiceData && (
         <GlobalTaxInvoiceModal
           sale={globalTaxInvoiceData.sale}
