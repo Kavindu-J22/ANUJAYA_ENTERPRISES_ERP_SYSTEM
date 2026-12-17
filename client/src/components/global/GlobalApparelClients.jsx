@@ -41,7 +41,7 @@ export function GlobalApparelClients({
           totalPaid: 0,
           totalSets: 0,
           receivable: 0,
-          invoices: []
+          invoices: new Map()
         };
       }
 
@@ -54,14 +54,17 @@ export function GlobalApparelClients({
       salesMap[key].totalPaid += paid;
       salesMap[key].totalSets += Number(s.qty || 1);
       salesMap[key].receivable += rec;
-      salesMap[key].invoices.push({
-        id: s.id,
-        date: s.date,
-        total: rev,
-        paid: paid,
-        status: s.paymentStatus || 'PAID',
-        receivable: rec
-      });
+      const invoiceNo = s.orderInvoiceNo || s.id;
+      const invoices = salesMap[key].invoices;
+      const invoice = invoices.get(invoiceNo) || {
+        id: s.id, invoiceNo, sourceOrderId: s.sourceOrderId, date: s.date,
+        total: 0, paid: 0, receivable: 0, status: s.paymentStatus || 'PAID'
+      };
+      invoice.total += rev;
+      invoice.paid += paid;
+      invoice.receivable += rec;
+      if (s.sourceOrderId) invoice.status = invoice.receivable <= 0 ? 'PAID' : invoice.paid > 0 ? 'PARTIAL' : 'CREDIT';
+      invoices.set(invoiceNo, invoice);
     });
 
     // Merge registered clients with aggregated sales metrics
@@ -73,7 +76,7 @@ export function GlobalApparelClients({
         totalPaid: 0,
         totalSets: 0,
         receivable: 0,
-        invoices: []
+        invoices: new Map()
       };
 
       return {
@@ -82,7 +85,7 @@ export function GlobalApparelClients({
         totalPaid: metrics.totalPaid,
         totalSets: metrics.totalSets,
         receivable: metrics.receivable,
-        invoices: metrics.invoices
+        invoices: [...metrics.invoices.values()]
       };
     });
 
@@ -279,13 +282,14 @@ export function GlobalApparelClients({
                   <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
                     {client.invoices.map(inv => (
                       <button
-                        key={inv.id}
+                        key={inv.invoiceNo}
+                        disabled={Boolean(inv.sourceOrderId && currentUser?.role !== 'ADMIN')}
                         onClick={() => onPrintInvoice(inv.id)}
                         className="px-2.5 py-1 rounded-lg bg-carbon-900 hover:bg-sky-600/30 border border-carbon-700 text-[11px] font-mono text-slate-300 hover:text-white transition flex items-center gap-1.5 shadow-sm"
                         title={`View & Print Tax Invoice ${inv.id} - Total: ${formatLKR(inv.total)} | Paid: ${formatLKR(inv.paid)} | Due: ${formatLKR(inv.receivable)}`}
                       >
                         <Receipt className="w-3 h-3 text-sky-400" />
-                        <span>{inv.id}</span>
+                        <span>{inv.invoiceNo}</span>
                         <span className={`text-[9px] px-1 py-0.2 rounded font-bold ${
                           inv.receivable > 0 ? 'bg-rose-950 text-rose-300 border border-rose-800' : 'bg-emerald-950 text-emerald-300 border border-emerald-800'
                         }`}>

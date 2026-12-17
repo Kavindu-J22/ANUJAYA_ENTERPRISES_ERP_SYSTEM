@@ -1,9 +1,12 @@
-﻿const mongoose = require('mongoose');
+const mongoose = require('mongoose');
 const { connectDB, getDbStatus } = require('../config/db');
 
 // Load the same model definitions as the API without loading any environment file.
 require('../data/store');
 require('../models/AdminAuth');
+require('../models/ChinaOperationalExpense');
+require('../models/ChinaCustomerOrder');
+require('../models/ChinaInvoiceRevision');
 
 async function main() {
   if (!await connectDB()) throw new Error('MongoDB unavailable.');
@@ -18,18 +21,20 @@ async function main() {
         if (error.code === 26) return [];
         throw error;
       });
-      for (const [key] of unique) {
+      for (const [key, options] of unique) {
         const fields = Object.keys(key);
         // Existing constraints in this application are single-field unique indexes.
         const group = fields.length === 1 ? '$' + fields[0] : Object.fromEntries(fields.map(field => [field, '$' + field]));
         const duplicates = await collection.aggregate([
+          ...(options.sparse ? [{ $match: { $or: fields.map(field => ({ [field]: { $exists: true } })) } }] : []),
           { $group: { _id: group, count: { $sum: 1 } } },
           { $match: { count: { $gt: 1 } } },
           { $count: 'groups' }
         ]).toArray();
         checks.push({
           collection: collection.collectionName, key,
-          uniqueIndexPresent: indexes.some(index => index.unique && !index.sparse && !index.partialFilterExpression &&
+          options: { unique: true, ...(options.sparse ? { sparse: true } : {}) },
+          uniqueIndexPresent: indexes.some(index => index.unique && Boolean(index.sparse) === Boolean(options.sparse) && !index.partialFilterExpression &&
             JSON.stringify(index.key) === JSON.stringify(key)),
           duplicateGroups: duplicates[0]?.groups ?? 0
         });

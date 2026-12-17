@@ -469,6 +469,466 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     assert.deepEqual(await globalStock('M-STABLE'), before);
   });
 
+  const expensesPath = '/global/china-operational-expenses';
+  const ordersPath = '/global/china-customer-orders';
+  const orderBody = items => ({
+    orderDate: '2029-01-01', customerSnapshot: { name: 'Synthetic Textile Works', billingAddress: 'Test billing address' },
+    items: items.map(([machineId, qty, unitPrice]) => ({ machineId, qty, unitPrice }))
+  });
+  const approval = (order, fields = {}) => ({
+    revision: order.revision, approvalDate: '2029-01-02', saleDate: '2029-01-02',
+    paymentStatus: 'CREDIT', paidAmountLkr: 0, ...fields
+  });
+  const expenseBody = fields => ({ expenseDate: '2029-01-04', category: 'Workshop "fixture"', title: '=SUM(1)',
+    amountLkr: 100000, allocationScope: 'UNALLOCATED', ...fields });
+  const createExpense = (fields, options) => expectApi(201, 'POST', expensesPath,
+    expenseBody({ paidAmountLkr: 0, paymentStatus: 'UNPAID', ...fields }), options);
+  const editOrder = (order, items) => ({
+    revision: order.revision, orderDate: order.orderDate, customerSnapshot: order.customerSnapshot,
+    items: items.map(([id, machineId, qty, unitPrice]) => ({ id, machineId, qty, unitPrice }))
+  });
+
+  test('China expenses reconcile accrual, actual cash dates, partner shares, edits and voids', async () => {
+    await createMachine('CHINA-FINANCE', 2);
+    await expectApi(201, 'POST', '/global/sales', { machineId: 'CHINA-FINANCE', qty: 1, date: '2029-01-03',
+      unitPrice: 1500000, frozenUnitCost: 1000000 });
+    const month = key => `${expensesPath}/summary?start=2029-${key}-01&end=2029-${key}-28`;
+    const original = (await expectApi(200, 'GET', month('01'))).selected;
+    const localExpenses = await expectApi(200, 'GET', '/local/expenses');
+    assert.equal(original.grossProfit, 500000);
+    assert.equal(original.netProfit, 500000);
+    const key = randomUUID();
+    let expense = await createExpense({}, { key });
+    assert.equal((await createExpense({}, { key })).id, expense.id);
+    assert.equal((await expectApi(200, 'GET', expensesPath)).filter(row => row.id === expense.id).length, 1);
+    const endpoint = expensesPath + '/' + expense.id;
+    const summarize = async (key = '01') => (await expectApi(200, 'GET', month(key))).selected;
+    let summary = await summarize();
+    assert.equal(summary.netProfit, 400000);
+    assert.equal(summary.unallocated, 100000);
+    assert.equal(summary.cashPaid, 0);
+    assert.equal(summary.outstanding, 100000);
+    const candidates = await Promise.all([120000, 120000].map(amountLkr =>
+      api('PUT', endpoint, expenseBody({ revision: expense.revision, amountLkr }))));
+    assert.deepEqual(candidates.map(response => response.status).sort(), [200, 409]);
+    expense = candidates.find(response => response.status === 200).body;
+    assert.equal((await summarize()).netProfit, 380000);
+    const pay = { revision: expense.revision, amountLkr: 120000, paymentDate: '2029-02-03', paymentMethod: 'Bank Transfer', paymentReference: 'OPERATING-REF' };
+    const paymentKey = randomUUID();
+    expense = await expectApi(200, 'POST', endpoint + '/payments', pay, { key: paymentKey });
+    assert.equal((await expectApi(200, 'POST', endpoint + '/payments', pay, { key: paymentKey })).paymentHistory.length, 1);
+    assert.equal((await summarize()).netProfit, 380000);
+    assert.equal((await summarize()).cashPaid, 0);
+    assert.equal((await summarize('02')).cashPaid, 120000);
+    expense = await expectApi(200, 'PUT', endpoint,
+      expenseBody({ revision: expense.revision, amountLkr: 120000, expenseDate: '2029-02-03', allocationScope: 'SHARED',
+        anujayaPercent: 60, globalPercent: 40 }));
+    assert.equal((await summarize()).netProfit, 500000);
+    summary = await summarize('02');
+    assert.equal(summary.netProfit, -120000);
+    assert.equal(summary.anujaya, 72000);
+    assert.equal(summary.global, 48000);
+    const global = await createExpense({ amountLkr: 10000, expenseDate: '2029-02-03', allocationScope: 'GLOBAL' });
+    const local = await createExpense({ amountLkr: 0.01, expenseDate: '2029-02-03', allocationScope: 'ANUJAYA' });
+    assert.equal(global.globalExpenseLkr, 10000);
+    assert.equal(local.anujayaExpenseLkr, 0.01);
+    assert.equal((await expectApi(200, 'GET', month('01'))).allTime.incurred, 130000.01);
+    const voidKey = randomUUID();
+    const payload = { revision: expense.revision, reason: 'Synthetic correction' };
+    expense = await expectApi(200, 'DELETE', endpoint, payload, { key: voidKey });
+    await expectApi(200, 'DELETE', endpoint, payload, { key: voidKey });
+    assert.equal((await summarize('02')).incurred, 10000.01);
+    assert.equal((await summarize('02')).cashPaid, 120000);
+    await expectApi(200, 'POST', endpoint + '/restore', { revision: expense.revision });
+    assert.equal((await summarize('02')).incurred, 130000.01);
+    assert.equal((await globalStock('CHINA-FINANCE')).availableStock, 1);
+    assert.deepEqual(await expectApi(200, 'GET', '/local/expenses'), localExpenses);
+    await expectApi(400, 'POST', expensesPath, expenseBody({ expenseDate: '2029-02-30', paymentStatus: 'UNPAID', paidAmountLkr: 0 }));
+    const partner = await expectApi(200, 'POST', '/auth/login', { role: 'PARTNER', pin: process.env.PARTNER_ACCESS_PIN });
+    await expectApi(403, 'GET', expensesPath, undefined, { token: partner.token });
+    await expectApi(403, 'GET', ordersPath, undefined, { token: partner.token });
+    assert.equal((await expectApi(200, 'GET', '/global/inventory', undefined, { token: partner.token }))
+      .expenseTotals.incurred, 130000.01);
+
+    const shipment = await createShipment('CHINA-COST-DUP', [['FIXTURE-ITEM', 'CHINA-FINANCE', 1]]);
+    await expectApi(200, 'POST', '/global/china-shipments/' + shipment.id + '/customs-expenses',
+      { category: 'Port Clearing Charges', actualLkr: 4000, reference: 'Customs-4000' });
+    await expectApi(409, 'POST', expensesPath, expenseBody({ expenseDate: '2029-02-03', amountLkr: 4000,
+      paymentStatus: 'PAID', paidAmountLkr: 4000, paymentMethod: 'Cash', paymentDate: '2029-02-03', paymentReference: ' customs-4000 ' }));
+    await createExpense({ expenseDate: '2029-03-03', amountLkr: 2500, costReference: 'ORIGINAL-OP-REF' });
+    await expectApi(409, 'POST', '/global/china-shipments/' + shipment.id + '/supplier-payments',
+      { trxId: 'original-op-ref', paymentDate: '2029-03-03', settledLkr: 2500 });
+    await mongoose.disconnect();
+    assert.equal(await connectDB(), true);
+    assert.equal((await expectApi(200, 'GET', endpoint)).status, 'ACTIVE');
+  });
+
+  test('three-line order approves once, allocates payments exactly and reprints frozen snapshots', async () => {
+    for (const [id, qty] of [['ORDER-A', 46], ['ORDER-B', 20], ['ORDER-C', 15]]) {
+      await expectApi(201, 'POST', '/global/machines', { id, brand: 'Fixture Brand', model: id, initialStock: qty,
+        usdPrice: 100, taxLKR: 1000 });
+    }
+    const requested = orderBody([['ORDER-A', 5, 100000], ['ORDER-B', 3, 100000], ['ORDER-C', 2, 100000]]);
+    let order = await expectApi(201, 'POST', ordersPath, requested);
+    const endpoint = ordersPath + '/' + order.id;
+    const quote = await expectApi(200, 'GET', endpoint + '/invoice');
+    assert.equal(quote.invoiceNo, undefined);
+    assert.equal(quote.orderStatus, 'PENDING');
+    assert.equal((await globalStock('ORDER-A')).availableStock, 46);
+    assert.equal(await mongoose.model('GlobalSale').countDocuments({ sourceOrderId: order.id }), 0);
+    order = await expectApi(200, 'PUT', endpoint, editOrder(order, order.items.map(item => [item.id, item.machineId, item.qty, item.unitPrice])));
+    assert.equal((await globalStock('ORDER-A')).availableStock, 46);
+    const pending = await expectApi(201, 'POST', ordersPath, requested);
+    await expectApi(200, 'DELETE', ordersPath + '/' + pending.id, { revision: pending.revision, reason: 'Duplicate request' });
+    await expectApi(404, 'GET', ordersPath + '/' + pending.id);
+    const approve = approval(order, { paymentStatus: 'PARTIAL', paidAmountLkr: 200000.01,
+      paymentMethod: 'Cash', paymentDate: '2029-01-03' });
+    const key = randomUUID();
+    order = await expectApi(200, 'POST', endpoint + '/approve', approve, { key });
+    assert.equal((await expectApi(200, 'POST', endpoint + '/approve', approve, { key })).invoiceNo, order.invoiceNo);
+    await expectApi(409, 'POST', endpoint + '/approve', approval(order));
+    const linked = () => mongoose.model('GlobalSale').find({ sourceOrderId: order.id }).lean();
+    let sales = await linked();
+    assert.equal(sales.length, 3);
+    assert.equal(sales.reduce((sum, row) => sum + Math.round(row.paidAmount * 100), 0), 20000001);
+    for (const [id, gross, available] of [['ORDER-A', 46, 41], ['ORDER-B', 20, 17], ['ORDER-C', 15, 13]]) {
+      const stock = await globalStock(id);
+      assert.equal(stock.grossStock, gross);
+      assert.equal(stock.availableStock, available);
+    }
+    const salePath = '/global/sales/' + sales[0].id;
+    await expectApi(409, 'PUT', salePath, { cancelled: true });
+    await expectApi(409, 'DELETE', salePath);
+    await expectApi(400, 'POST', '/global/sales', { ...sale('ORDER-A', 1), sourceOrderId: order.id });
+    const body = { revision: order.revision, amountLkr: 799999.99, paymentMethod: 'Cash', paymentDate: '2029-01-04' };
+    const settleKey = randomUUID();
+    order = await expectApi(200, 'POST', endpoint + '/payments', body, { key: settleKey });
+    await expectApi(200, 'POST', endpoint + '/payments', body, { key: settleKey });
+    assert.equal(order.paymentStatus, 'PAID');
+    assert.equal(order.outstandingAmountLkr, 0);
+    sales = await linked();
+    assert.ok(sales.every(row => row.paymentStatus === 'PAID'));
+    assert.equal((await globalStock('ORDER-A')).availableStock, 41);
+    const revised = editOrder(order, [[order.items[0].id, 'ORDER-A', 1, 100000]]);
+    await expectApi(409, 'POST', endpoint + '/revise', revised);
+    await expectApi(409, 'POST', endpoint + '/cancel', { revision: order.revision, reason: 'Paid order requires reversal' });
+    const invoice = await expectApi(200, 'GET', endpoint + '/invoice');
+    assert.equal(invoice.invoiceNo, order.invoiceNo);
+    assert.equal(invoice.items.length, 3);
+    assert.equal(invoice.items[0].frozenUnitCost, undefined);
+    await expectApi(200, 'PUT', '/global/machines/ORDER-A', { brand: 'Changed brand', usdPrice: 900 });
+    await mongoose.disconnect();
+    assert.equal(await connectDB(), true);
+    assert.deepEqual(await expectApi(200, 'GET', endpoint + '/invoice'), invoice);
+    assert.match(invoice.items[0].brand, /Fixture Brand/);
+    assert.equal((await linked()).find(row => row.machineId === 'ORDER-A').frozenUnitCost, 32500);
+    await createExpense({ expenseDate: '2029-01-04', title: 'Combined fixture', amountLkr: 50000 });
+    const combined = await expectApi(200, 'GET', expensesPath + '/summary?start=2029-01-02&end=2029-01-04');
+    assert.equal(combined.selected.revenue, 2500000);
+    assert.equal(combined.selected.cost, 1325000);
+    assert.equal(combined.selected.netProfit, 1125000);
+  });
+
+  test('approved credit revisions use net stock movement and cancellation reverses exactly once', async () => {
+    let order = await expectApi(201, 'POST', ordersPath, orderBody([['ORDER-A', 5, 50000]]));
+    const endpoint = ordersPath + '/' + order.id;
+    order = await expectApi(200, 'POST', endpoint + '/approve', approval(order));
+    assert.equal(order.outstandingAmountLkr, 250000);
+    const cost = order.items[0].frozenUnitCost;
+    const line = order.items[0].id;
+    const revise = async (sku, qty) => expectApi(200, 'POST', endpoint + '/revise',
+      editOrder(order, [[line, sku, qty, 50000]]));
+    order = await revise('ORDER-A', 7);
+    assert.equal((await globalStock('ORDER-A')).availableStock, 34);
+    assert.equal(order.items[0].frozenUnitCost, cost);
+    order = await revise('ORDER-A', 3);
+    assert.equal((await globalStock('ORDER-A')).availableStock, 38);
+    order = await revise('ORDER-B', 3);
+    assert.equal((await globalStock('ORDER-A')).availableStock, 41);
+    assert.equal((await globalStock('ORDER-B')).availableStock, 14);
+    const key = randomUUID();
+    const payload = { revision: order.revision, reason: 'Customer withdrew before dispatch' };
+    await expectApi(200, 'POST', endpoint + '/cancel', payload, { key });
+    await expectApi(200, 'POST', endpoint + '/cancel', payload, { key });
+    assert.equal((await globalStock('ORDER-B')).availableStock, 17);
+    const invoice = await expectApi(200, 'GET', endpoint + '/invoice');
+    assert.equal(invoice.orderStatus, 'CANCELLED');
+    assert.equal(invoice.outstandingAmountLkr, 0);
+    assert.equal(await mongoose.model('ChinaInvoiceRevision').countDocuments({ orderId: order.id }), 5);
+    const dispatched = await expectApi(201, 'POST', ordersPath, orderBody([['ORDER-A', 1, 50000]]));
+    const approved = await expectApi(200, 'POST', ordersPath + '/' + dispatched.id + '/approve',
+      approval(dispatched, { dispatchDate: '2029-01-02' }));
+    await expectApi(409, 'POST', ordersPath + '/' + dispatched.id + '/cancel', { revision: approved.revision, reason: 'Already delivered' });
+  });
+
+  test('approved order ownership, payment and monthly expenses reconcile to the same ledger profit', async () => {
+    await expectApi(201, 'POST', '/global/machines', { id: 'ORDER-OWN-A', brand: 'Test', model: 'Shared item',
+      initialStock: 5, taxLKR: 350000 });
+    await expectApi(201, 'POST', '/global/machines', { id: 'ORDER-OWN-B', brand: 'Test', model: 'Global item',
+      initialStock: 4, taxLKR: 350000 });
+    const shipment = await expectApi(201, 'POST', '/global/china-shipments', {
+      id: 'ORDER-OWN-SHIP', shipmentNo: 'ORDER-OWN-SHIP', invoiceNo: 'TEST-ORDER-OWN-SHIP', settlementMode: 'item_ownership',
+      items: [
+        { id: 'OWN-A', sku: 'ORDER-OWN-A', model: 'Shared item', qtyOrdered: 5, qtyShipped: 4, ownershipCategory: 'SHARED', anujayaProfitShare: 0.6, globalProfitShare: 0.4 },
+        { id: 'OWN-B', sku: 'ORDER-OWN-B', model: 'Global item', qtyOrdered: 4, qtyShipped: 3, ownershipCategory: 'GLOBAL_EXCLUSIVE' }
+      ]
+    });
+    const created = await expectApi(201, 'POST', ordersPath, {
+      ...orderBody([['ORDER-OWN-A', 1, 500000], ['ORDER-OWN-B', 1, 500000]]), orderDate: '2029-04-01'
+    });
+    const summaryPath = expensesPath + '/summary?start=2029-04-01&end=2029-04-30';
+    await createExpense({ expenseDate: '2029-04-03', amountLkr: 50000, allocationScope: 'CUSTOM', anujayaPercent: 30, globalPercent: 70 });
+    assert.equal((await expectApi(200, 'GET', summaryPath)).selected.netProfit, -50000);
+    const approved = await expectApi(200, 'POST', ordersPath + '/' + created.id + '/approve', approval(created, {
+      approvalDate: '2029-04-04', saleDate: '2029-04-04', paymentStatus: 'PAID', paidAmountLkr: 1000000,
+      paymentMethod: 'Bank Transfer', paymentDate: '2029-04-02', warranties: [{ id: created.items[0].id, warranty: 'Fixture warranty' }]
+    }));
+    assert.equal(approved.outstandingAmountLkr, 0);
+    assert.equal(approved.items[0].warranty, 'Fixture warranty');
+    const rows = await mongoose.model('GlobalSale').find({ sourceOrderId: created.id }).sort('machineId').lean();
+    assert.deepEqual(rows.map(row => [row.anujayaProfitShare, row.globalProfitShare, row.frozenUnitCost]), [[0.6, 0.4, 350000], [0, 1, 350000]]);
+    assert.deepEqual(rows.map(row => [row.sourceShipmentId, row.sourceShipmentItemId]), [[shipment.id, 'OWN-A'], [shipment.id, 'OWN-B']]);
+    assert.equal(new Set(rows.map(row => row.orderInvoiceNo)).size, 1);
+    const { selected } = await expectApi(200, 'GET', summaryPath);
+    assert.deepEqual([selected.revenue, selected.cost, selected.grossProfit, selected.incurred, selected.netProfit],
+      [1000000, 700000, 300000, 50000, 250000]);
+    const [first, second] = rows;
+    const a = 150000 * first.anujayaProfitShare + 150000 * second.anujayaProfitShare - selected.anujaya;
+    const g = 150000 * first.globalProfitShare + 150000 * second.globalProfitShare - selected.global;
+    assert.equal(a + g - selected.unallocated, selected.netProfit);
+    const after = await expectApi(200, 'GET', '/global/china-shipments/' + shipment.id);
+    assert.deepEqual(after.items, shipment.items);
+    const audit = await expectApi(200, 'GET', '/system/export-audit');
+    assert.ok(audit.globalModule.customerOrders.some(row => row.id === approved.id));
+    assert.ok(audit.globalModule.invoiceRevisions.some(row => row.orderId === approved.id));
+    assert.ok(audit.globalModule.operationalExpenses.some(row => row.expenseDate === '2029-04-03'));
+    assert.ok(audit.integrityEvents.some(row => row.kind === 'china.order.approve' && row.movement.orderId === approved.id &&
+      row.actor && row.operationId && row.movement.revenueDeltaLkr === 1000000));
+  });
+
+  test('approval aggregates repeated SKUs, rolls back partial sales and competes safely with standalone sales', async () => {
+    await createMachine('ORDER-RACE', 3);
+    await createMachine('ORDER-FAIL', 1);
+    const impossible = await expectApi(201, 'POST', ordersPath, orderBody([['ORDER-RACE', 1, 100], ['ORDER-FAIL', 2, 100]]));
+    await expectApi(409, 'POST', ordersPath + '/' + impossible.id + '/approve', approval(impossible));
+    assert.equal((await globalStock('ORDER-RACE')).availableStock, 3);
+    const duplicate = await expectApi(201, 'POST', ordersPath, orderBody([['ORDER-RACE', 2, 100], ['ORDER-RACE', 2, 100]]));
+    await expectApi(409, 'POST', ordersPath + '/' + duplicate.id + '/approve', approval(duplicate));
+    const rollback = await expectApi(201, 'POST', ordersPath, orderBody([['ORDER-RACE', 1, 100], ['ORDER-RACE', 1, 100]]));
+    const model = mongoose.model('GlobalSale');
+    const create = model.create;
+    let writes = 0;
+    model.create = async function (...args) {
+      if (++writes === 2) throw new Error('Synthetic failure after first linked sale insert');
+      return create.apply(this, args);
+    };
+    try {
+      await expectApi(500, 'POST', ordersPath + '/' + rollback.id + '/approve', approval(rollback));
+    } finally {
+      model.create = create;
+    }
+    assert.equal(await model.countDocuments({ sourceOrderId: rollback.id }), 0);
+    assert.equal(await mongoose.model('ChinaInvoiceRevision').countDocuments({ orderId: rollback.id }), 0);
+    assert.equal((await expectApi(200, 'GET', ordersPath + '/' + rollback.id)).orderStatus, 'PENDING');
+    assert.equal((await globalStock('ORDER-RACE')).availableStock, 3);
+    const contender = await expectApi(201, 'POST', ordersPath, orderBody([['ORDER-RACE', 3, 100]]));
+    const results = await Promise.all([
+      api('POST', ordersPath + '/' + rollback.id + '/approve', approval(rollback)),
+      api('POST', ordersPath + '/' + contender.id + '/approve', approval(contender)),
+      api('POST', '/global/sales', sale('ORDER-RACE', 3))
+    ]);
+    assert.equal(results.filter(result => result.status === 200 || result.status === 201).length, 1);
+    assert.equal(results.filter(result => result.status === 409).length, 2);
+    assert.ok((await globalStock('ORDER-RACE')).availableStock >= 0);
+  });
+
+  test('real server entry point reads posted records from the isolated replica set', async () => {
+    const port = await getPort();
+    const db = new URL(process.env.MONGO_URI);
+    assert.equal(db.hostname, '127.0.0.1');
+    assert.equal(db.pathname, '/' + testDatabase);
+    const child = spawn(process.execPath, [path.join(__dirname, '../server.js')], {
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PORT: String(port), ENABLE_ALERT_CRON: 'false' }
+    });
+    let log = '';
+    child.stdout.on('data', data => { log += data; });
+    child.stderr.on('data', data => { log += data; });
+    const root = 'http://127.0.0.1:' + port + '/api';
+    try {
+      let ready = false;
+      for (let iteration = 0; iteration < 45 && !ready && child.exitCode === null; iteration++) {
+        const response = await fetch(root + '/system/readiness').catch(() => null);
+        ready = response?.ok;
+        if (!ready) await delay(200);
+      }
+      assert.ok(ready, log);
+      const headers = { Authorization: 'Bearer ' + adminToken };
+      const order = await mongoose.model('ChinaCustomerOrder').findOne({ orderStatus: 'APPROVED', paidAmountLkr: 1000000 }).lean();
+      const response = await fetch(root + ordersPath + '/' + order.id + '/invoice', { headers });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).invoiceNo, order.invoiceNo);
+      const expenses = await fetch(root + expensesPath, { headers });
+      assert.equal(expenses.status, 200);
+      assert.ok((await expenses.json()).some(row => row.title === 'Combined fixture'));
+      assert.doesNotMatch(log, /Initialization failed|Unable to establish MongoDB/);
+    } finally {
+      if (child.exitCode === null) {
+        const exited = new Promise(resolve => child.once('exit', resolve));
+        child.kill();
+        await exited;
+      }
+    }
+  });
+
+  test('Chromium verifies the new forms, filtered export and multipage A4 printing',
+    { skip: !process.env.ERP_TEST_CHROMIUM, timeout: 70000 }, async () => {
+      const { startBrowser } = require('../test-support/chromiumSmoke');
+      const { user, token } = await expectApi(200, 'POST', '/auth/login', {
+        role: 'ADMIN', path: 'global', password: process.env.ADMIN_INITIAL_PASSWORD
+      });
+      const browser = await startBrowser(process.env.ERP_TEST_CHROMIUM, path.join(directory, 'china-browser-profile'));
+      await browser.command('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1240, deviceScaleFactor: 1, mobile: false });
+      const doc = "document.querySelector('#printable-document')";
+      const inDialog = "document.querySelector('dialog[open]')";
+      const set = (label, value, index = 0) => browser.evaluate(`(() => {
+        const labels = [...document.querySelectorAll('dialog[open] label')].filter(node =>
+          node.querySelector('span')?.textContent === ${JSON.stringify(label)});
+        const node = labels[${index}]?.querySelector('input,select,textarea');
+        if (!node) throw new Error('Missing form field');
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, ${JSON.stringify(value)});
+        node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+      })()`);
+      const clickIn = (container, label) => browser.evaluate(`[...(${container}).querySelectorAll('button')].find(node =>
+        node.textContent.trim() === ${JSON.stringify(label)}).click()`);
+      const waitRow = value => `[...document.querySelectorAll('tbody tr')].find(node => node.innerText.includes(${JSON.stringify(value)}))`;
+      const screenshot = async name => {
+        if (!process.env.ERP_TEST_ARTIFACTS) return;
+        const target = path.resolve(process.env.ERP_TEST_ARTIFACTS);
+        await fs.mkdir(target, { recursive: true });
+        const { data } = await browser.command('Page.captureScreenshot', { format: 'png' });
+        await fs.writeFile(path.join(target, name + '.png'), Buffer.from(data, 'base64'));
+      };
+      try {
+        await browser.command('Page.addScriptToEvaluateOnNewDocument', { source:
+          `sessionStorage.setItem('consortium_erp_user', ${JSON.stringify(JSON.stringify(user))});
+           sessionStorage.setItem('consortium_erp_token', ${JSON.stringify(token)});
+           sessionStorage.setItem('consortium_erp_path', 'global');` });
+        await browser.command('Page.navigate', { url: base.replace(/\/api$/, '') });
+        await browser.click('China Import & Finance');
+        await browser.click('Operational Expenses');
+        await browser.waitFor("!document.querySelector('main')?.innerText.includes('Loading expenses')");
+        await browser.click('Add expense');
+        await set('Expense category', 'Browser custom category');
+        await set('Expense title', '=Browser fiscal fixture');
+        await set('Expense amount (LKR)', '10000.25');
+        await set('Allocation', 'UNALLOCATED');
+        await clickIn(inDialog, 'Add expense');
+        await browser.waitFor(waitRow('=Browser fiscal fixture') + '?.innerText');
+        await screenshot('operational-expenses');
+        await browser.evaluate(`(() => {
+          const original = URL.createObjectURL;
+          URL.createObjectURL = blob => {
+            blob.text().then(text => { window.exportedChinaCSV = text; });
+            return original.call(URL, blob);
+          };
+        })()`);
+        await browser.click('Export CSV');
+        await browser.waitFor('Boolean(window.exportedChinaCSV)');
+        const csv = await browser.evaluate('window.exportedChinaCSV');
+        assert.match(csv, /"'=Browser fiscal fixture"/);
+        assert.doesNotMatch(csv, /Combined fixture/);
+        await browser.click('Print report');
+        await browser.waitFor(doc + "?.innerText.includes('=Browser fiscal fixture')");
+        assert.match(await browser.evaluate(doc + '.innerText'), /ANUJAYA ENTERPRISES/);
+        assert.doesNotMatch(await browser.evaluate(doc + '.innerText'), /Combined fixture|CHINA\) CONSORTIUM/);
+        await screenshot('operational-expense-report');
+        await browser.click('Close preview');
+
+        await browser.click('Customer Orders');
+        await browser.waitFor("!document.querySelector('main')?.innerText.includes('Loading customer orders')");
+        await browser.click('New order');
+        await set('Customer name', 'Browser order fixture');
+        await set('Machine SKU (line 1)', 'ORDER-A');
+        await set('Unit selling price (LKR)', '100000.25');
+        await clickIn(inDialog, 'Add machine line');
+        await set('Machine SKU (line 2)', 'ORDER-B');
+        await set('Unit selling price (LKR)', '120000', 1);
+        await clickIn(inDialog, 'New customer order');
+        const row = waitRow('Browser order fixture');
+        await browser.waitFor(row + "?.innerText.includes('PENDING')");
+        await clickIn(row, 'Print');
+        await browser.waitFor(doc + "?.innerText.includes('PENDING APPROVAL')");
+        assert.equal(await browser.evaluate(doc + '.querySelectorAll("tbody tr").length'), 2);
+        await screenshot('pending-order-confirmation');
+        await browser.click('Close preview');
+        await clickIn(row, 'Approve order');
+        await browser.waitFor('Boolean(' + inDialog + ')');
+        await set('Payment status', 'CREDIT');
+        await clickIn(inDialog, 'Approve order');
+        await browser.waitFor(row + "?.innerText.includes('APPROVED')");
+        await screenshot('customer-orders');
+        await clickIn(row, 'Print');
+        await browser.waitFor(doc + "?.innerText.includes('COMMERCIAL INVOICE')");
+        const printed = await browser.evaluate(doc + '.innerText');
+        assert.match(printed, /ANUJAYA ENTERPRISES/);
+        assert.match(printed, /220,000\.25/);
+        assert.doesNotMatch(printed, /PENDING APPROVAL|CHINA\) CONSORTIUM|Frozen cost/);
+        await screenshot('multi-item-invoice');
+        const orderNo = await browser.evaluate('(' + row + ').cells[0].innerText');
+        await browser.click('Close preview');
+        await browser.click('Sales & Invoices');
+        const linked = waitRow(orderNo);
+        await browser.waitFor(linked + '?.innerText');
+        await browser.evaluate('(' + linked + ').querySelector("button[title*=Print]").click()');
+        await browser.waitFor(doc + "?.innerText.includes('COMMERCIAL INVOICE')");
+        assert.equal(await browser.evaluate(doc + '.querySelectorAll("tbody tr").length'), 2);
+        await browser.click('Close preview');
+        await clickIn(linked, 'View order');
+        await browser.waitFor(inDialog + "?.innerText.includes('Browser order fixture')");
+        await clickIn(inDialog, 'Close');
+
+        const machine = await createMachine('ORDER-PRINT', 60);
+        const many = await expectApi(201, 'POST', ordersPath, orderBody(
+          Array.from({ length: 48 }, () => [machine.id, 1, 50000])));
+        const approved = await expectApi(200, 'POST', ordersPath + '/' + many.id + '/approve', approval(many));
+        await browser.click('Refresh');
+        const manyRow = waitRow(approved.orderNo);
+        await browser.waitFor(manyRow + "?.innerText.includes('APPROVED')");
+        await clickIn(manyRow, 'Print');
+        await browser.waitFor(doc + '?.querySelectorAll("tbody tr").length === 48');
+        const { data } = await browser.command('Page.printToPDF', { preferCSSPageSize: true, printBackground: true });
+        const pdf = Buffer.from(data, 'base64');
+        assert.ok((pdf.toString('latin1').match(/\/Type\s*\/Page\b/g) || []).length > 1);
+        if (process.env.ERP_TEST_ARTIFACTS) await fs.writeFile(path.join(process.env.ERP_TEST_ARTIFACTS, 'multi-page-invoice.pdf'), pdf);
+        await browser.click('Close preview');
+
+        const assertCompanyHeading = async () => {
+          assert.equal(await browser.evaluate(doc + '.querySelector("h1").innerText.trim()'), 'ANUJAYA ENTERPRISES');
+          assert.doesNotMatch(await browser.evaluate(doc + '.innerText'), /& GLOBAL ENTERPRISES \(CHINA\) CONSORTIUM/i);
+        };
+        await browser.click('Print A4 Audit Statement');
+        await browser.waitFor(doc + "?.innerText.includes('FINANCIAL AUDIT STATEMENT')");
+        await assertCompanyHeading();
+        await browser.evaluate(doc + '.parentElement.parentElement.querySelector("[class*=\\"print:hidden\\"] button:last-child").click()');
+        await browser.click('Sales & Invoices');
+        const legacy = waitRow('CHINA-FINANCE');
+        await browser.waitFor(legacy + '?.innerText');
+        await browser.evaluate('(' + legacy + ').querySelector("button[title*=Print]").click()');
+        await browser.waitFor(doc + "?.innerText.toUpperCase().includes('COMMERCIAL TAX INVOICE')");
+        await assertCompanyHeading();
+        await browser.evaluate(doc + '.parentElement.querySelector(".no-print button:last-child").click()');
+
+        await browser.click('50/50 Equity Audit');
+        await browser.click('Print settlement summary');
+        await browser.waitFor(doc + "?.innerText.includes('Partner settlement summary')");
+        await assertCompanyHeading();
+        assert.match(await browser.evaluate(doc + '.innerText'), /Global Enterprises/);
+      } finally {
+        await browser.stop();
+      }
+    });
+
   test('Chromium keeps quantities stable across navigation, reload, outage and recovery',
     { skip: !process.env.ERP_TEST_CHROMIUM }, async () => {
       const { startBrowser } = require('../test-support/chromiumSmoke');

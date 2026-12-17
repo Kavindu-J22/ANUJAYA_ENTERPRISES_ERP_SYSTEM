@@ -52,9 +52,6 @@ export function GlobalTaxInvoiceModal({ sale, machine, onClose }) {
                 <h1 className="font-display font-black text-3xl uppercase tracking-tight text-slate-900">
                   ANUJAYA ENTERPRISES
                 </h1>
-                <div className="text-sm font-bold text-sky-700 uppercase tracking-widest">
-                  & GLOBAL ENTERPRISES (CHINA) CONSORTIUM
-                </div>
                 <div className="text-xs text-slate-600 mt-1">
                   Apparel Machinery Logistics, High-Speed Sewing Systems & Automated Equipment
                 </div>
@@ -201,7 +198,7 @@ export function GlobalTaxInvoiceModal({ sale, machine, onClose }) {
 
             <div className="text-center w-56 space-y-2">
               <div className="h-10 border-b border-slate-400"></div>
-              <div className="text-xs font-mono text-slate-600 uppercase font-bold">Authorized Consortium Signature</div>
+              <div className="text-xs font-mono text-slate-600 uppercase font-bold">Authorized Signature</div>
             </div>
           </div>
         </div>

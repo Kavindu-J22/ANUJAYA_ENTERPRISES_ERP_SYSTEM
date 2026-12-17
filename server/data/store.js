@@ -190,6 +190,7 @@ const store = {
     return runMutation(`global-sale:update:${id}`, data, context, async (session, audit) => {
       const previous = await GlobalSale.findOne(toIdQuery(id)).session(session).lean();
       if (!previous) fail(404, 'Sale not found.');
+      if (previous.sourceOrderId) fail(409, 'Manage this sale through its customer order.');
       if (data.__v !== undefined) checkVersion(previous, data.__v);
       const next = { ...previous, ...updates };
       const changes = await checkSaleMovement(previous, next, session);
@@ -206,6 +207,7 @@ const store = {
     return transaction(async session => {
       const sale = await GlobalSale.findOne(toIdQuery(id)).session(session).lean();
       if (!sale) return true;
+      if (sale.sourceOrderId) fail(409, 'Manage this sale through its customer order.');
       if (!sale.cancelled) fail(409, 'Cancel the sale before deleting it.');
       await GlobalSale.deleteOne({ _id: sale._id }, { session });
       return true;
@@ -480,7 +482,7 @@ const store = {
     return (await AlertLog.create(log)).toObject();
   },
 
-  async getMachineOwnershipRules() {
+  async getMachineOwnershipRules(session) {
     const extractRules = (shipments = []) => {
       const rules = [];
       for (const s of shipments) {
@@ -504,6 +506,7 @@ const store = {
 
     const list = await ChinaShipment.find({ settlementMode: 'item_ownership' })
       .select('id shipmentNo settlementMode items')
+      .session(session || null)
       .lean();
     return extractRules(list);
   },

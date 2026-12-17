@@ -1,4 +1,4 @@
-﻿const GlobalMachine = require('../models/GlobalMachine');
+const GlobalMachine = require('../models/GlobalMachine');
 const GlobalSale = require('../models/GlobalSale');
 const { fail, numeric, modelFields } = require('./integrity');
 
@@ -27,7 +27,8 @@ async function lockMachine(id, session) {
 }
 
 function saleFields(data, isCreate) {
-  const clean = modelFields(GlobalSale, data, isCreate ? [] : ['id']);
+  const orderFields = ['sourceOrderId', 'sourceOrderLineId', 'sourceOrderNo', 'orderInvoiceNo', 'sourceType'];
+  const clean = modelFields(GlobalSale, data, isCreate ? orderFields : ['id', ...orderFields]);
   if (isCreate || 'qty' in clean) clean.qty = numeric(clean.qty, 'Sale quantity', { min: 1, integer: true });
   if ('cancelled' in clean && typeof clean.cancelled !== 'boolean') fail(400, 'Cancellation must be a boolean.');
   return clean;
@@ -42,26 +43,35 @@ function globalMachineFields(data, isCreate) {
 }
 
 async function checkSaleMovement(previous, next, session) {
-  const quantities = new Map();
-  for (const sale of [previous, next]) {
-    if (!sale?.machineId || quantities.has(sale.machineId)) continue;
-    quantities.set(sale.machineId, {
-      before: previous?.machineId === sale.machineId && !previous.cancelled ? previous.qty ?? 1 : 0,
-      after: next?.machineId === sale.machineId && !next.cancelled ? next.qty : 0
-    });
-  }
-  const changes = [];
-  for (const id of [...quantities.keys()].sort()) {
-    const { before, after } = quantities.get(id);
-    if (before === after && previous?.machineId === next?.machineId) continue;
-    const machine = await lockMachine(id, session);
-    const delta = before - after;
-    const available = grossStock(machine) - await activeSold(id, session);
-    if (delta < 0 && available + delta < 0) fail(409, `Insufficient stock for ${id}.`);
-    if (delta) changes.push({ machineId: id, before: available, delta, after: available + delta });
-  }
-  return changes;
+  const verify = previous?.machineId === next?.machineId ? [] :
+    [previous?.machineId, next?.machineId].filter(Boolean);
+  return (await checkSaleMovements([previous], [next], session, verify)).changes;
 }
 
-module.exports = { idQuery, grossStock, activeSold, lockMachine, saleFields, globalMachineFields, checkSaleMovement };
+async function checkSaleMovements(previous, next, session, verify = []) {
+  const quantities = new Map(verify.map(id => [id, 0]));
+  const required = new Set(verify);
+  for (const [sales, direction] of [[previous, 1], [next, -1]]) {
+    for (const sale of sales) {
+      if (!sale?.machineId || sale.cancelled) continue;
+      const qty = numeric(sale.qty ?? 1, 'Sale quantity', { min: 1, integer: true });
+      quantities.set(sale.machineId, (quantities.get(sale.machineId) || 0) + direction * qty);
+    }
+  }
+  const changes = [];
+  const machines = new Map();
+  for (const id of [...quantities.keys()].sort()) {
+    const delta = quantities.get(id);
+    if (!delta && !required.has(id)) continue;
+    const machine = await lockMachine(id, session);
+    machines.set(id, machine);
+    if (!delta) continue;
+    const available = grossStock(machine) - await activeSold(id, session);
+    if (delta < 0 && available + delta < 0) fail(409, `Insufficient stock for ${id}.`);
+    changes.push({ machineId: id, before: available, delta, after: available + delta });
+  }
+  return { changes, machines };
+}
+
+module.exports = { idQuery, grossStock, activeSold, lockMachine, saleFields, globalMachineFields, checkSaleMovement, checkSaleMovements };
 

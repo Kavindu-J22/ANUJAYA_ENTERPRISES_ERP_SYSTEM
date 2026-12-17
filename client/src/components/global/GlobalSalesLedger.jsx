@@ -25,6 +25,7 @@ export function GlobalSalesLedger({
   onRestoreSale,
   onPermanentDeleteSale,
   onPrintInvoice,
+  onViewOrder,
   onMarkFullyPaid,
   currentUser
 }) {
@@ -60,6 +61,8 @@ export function GlobalSalesLedger({
 
       return (
         s.id.toLowerCase().includes(q) ||
+        (s.orderInvoiceNo || '').toLowerCase().includes(q) ||
+        (s.sourceOrderNo || '').toLowerCase().includes(q) ||
         (s.customer || '').toLowerCase().includes(q) ||
         (s.phone || '').toLowerCase().includes(q) ||
         (s.machineId || '').toLowerCase().includes(q) ||
@@ -71,11 +74,13 @@ export function GlobalSalesLedger({
 
   const exportCSV = () => {
     let csv = "data:text/csv;charset=utf-8,";
-    csv += "Invoice ID,Date,SKU,Brand,Model,Serials,Customer,Phone,Region,Payment,Status,Paid Amount,Receivable,Qty,Unit Price,Gross Revenue,Cost LKR,Net Profit\r\n";
+    csv += "Invoice ID,Sale Line ID,Order Number,Date,SKU,Brand,Model,Serials,Customer,Phone,Region,Payment,Status,Paid Amount,Receivable,Qty,Unit Price,Gross Revenue,Cost LKR,Net Profit\r\n";
 
     enrichedSales.forEach(s => {
       const row = [
+        s.orderInvoiceNo || s.id,
         s.id,
+        s.sourceOrderNo || '',
         s.date,
         s.machineId,
         s.machine.brand || '',
@@ -202,7 +207,10 @@ export function GlobalSalesLedger({
                     key={sale.id} 
                     className={`hover:bg-carbon-900/40 transition ${sale.cancelled ? 'opacity-50 line-through' : ''}`}
                   >
-                    <td className="px-4 py-3 font-mono font-bold text-sky-400 whitespace-nowrap">{sale.id}</td>
+                    <td className="px-4 py-3 font-mono font-bold text-sky-400">
+                      {sale.orderInvoiceNo || sale.id}
+                      {sale.sourceOrderNo && <div className="text-xs text-slate-400">{sale.sourceOrderNo}</div>}
+                    </td>
                     <td className="px-4 py-3 font-mono text-slate-400 whitespace-nowrap">{sale.date}</td>
                     <td className="px-4 py-3">
                       <div className="font-bold text-white">{sale.customer}</div>
@@ -269,16 +277,18 @@ export function GlobalSalesLedger({
                     </td>
                     <td className="px-4 py-3 text-center">
                       <div className="flex items-center justify-center gap-1.5">
-                        <button
+                        {sale.sourceOrderId && onViewOrder &&
+                          <button onClick={() => onViewOrder(sale.sourceOrderId)} className="rounded-lg bg-carbon-800 px-2 py-1 text-xs text-sky-200">View order</button>}
+                        {(!sale.sourceOrderId || onViewOrder) && <button
                           onClick={() => onPrintInvoice(sale.id)}
                           title="Print Commercial Tax Invoice"
                           className="p-1.5 rounded-lg bg-carbon-800 hover:bg-sky-600 text-slate-300 hover:text-white transition"
                         >
                           <Printer className="w-3.5 h-3.5" />
-                        </button>
+                        </button>}
                         
                         {/* Mark as Fully Paid Quick Action Button */}
-                        {canManage && !sale.cancelled && sale.receivable > 0 && onMarkFullyPaid && (
+                        {canManage && !sale.sourceOrderId && !sale.cancelled && sale.receivable > 0 && onMarkFullyPaid && (
                           <button
                             onClick={() => onMarkFullyPaid(sale)}
                             title="Mark as Fully Paid (Clear Outstanding Due)"
@@ -289,7 +299,7 @@ export function GlobalSalesLedger({
                           </button>
                         )}
 
-                        {canManage && !sale.cancelled && (
+                        {canManage && !sale.sourceOrderId && !sale.cancelled && (
                           <>
                             <button
                               onClick={() => onOpenEditSaleModal(sale)}
@@ -331,7 +341,7 @@ export function GlobalSalesLedger({
                           </>
                         )}
 
-                        {canManage && sale.cancelled && (
+                        {canManage && !sale.sourceOrderId && sale.cancelled && (
                           <>
                             {onRestoreSale && (
                               <button

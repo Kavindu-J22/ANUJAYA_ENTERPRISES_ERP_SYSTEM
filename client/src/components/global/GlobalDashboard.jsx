@@ -224,7 +224,7 @@ export function GlobalDashboard({
         {/* Net Profit */}
         <div className="glass-card p-5 rounded-2xl border border-carbon-700/70 shadow-lg">
           <div className="flex justify-between items-center text-slate-400 mb-2">
-            <span className="text-xs uppercase font-bold tracking-wider">Consortium Profit</span>
+            <span className="text-xs uppercase font-bold tracking-wider">Net profit after expenses</span>
             <Wallet className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-xl sm:text-2xl font-black font-mono text-emerald-400">
@@ -346,14 +346,14 @@ export function GlobalDashboard({
                         </span>
                       </td>
                       <td className="px-3.5 py-3 text-right">
-                        <button
+                        {(!sale.sourceOrderId || currentUser?.role === 'ADMIN') && <button
                           onClick={() => onPrintInvoice(sale)}
                           className="px-2 py-1 rounded-lg bg-carbon-850 hover:bg-sky-600 text-slate-300 hover:text-white transition text-xs flex items-center gap-1.5 ml-auto"
                           title="Print Commercial Tax Invoice"
                         >
                           <Printer className="w-3.5 h-3.5" />
                           <span>Invoice</span>
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))

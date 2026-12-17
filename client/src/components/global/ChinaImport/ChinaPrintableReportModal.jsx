@@ -166,7 +166,7 @@ export function ChinaPrintableReportModal({ isOpen, shipment, onClose }) {
                     ANUJAYA ENTERPRISES
                   </h1>
                   <p className="text-xs font-semibold text-slate-600 tracking-wide">
-                    INDUSTRIAL APPAREL MACHINERY CONSORTIUM & GLOBAL IMPORT LOGISTICS
+                    INDUSTRIAL APPAREL MACHINERY & IMPORT LOGISTICS
                   </p>
                   <p className="text-xs text-slate-500 font-mono mt-0.5">
                     200/2B/1, Pahala Kosgama, Kosgama, Sri Lanka • Hotline: 077 412 7702 • Reg: PV/WP/78412
@@ -458,7 +458,7 @@ export function ChinaPrintableReportModal({ isOpen, shipment, onClose }) {
                   <OfficialSealStamp text="ANUJAYA ENTERPRISES AUDITED" className="w-16 h-16 opacity-85" />
                 </div>
                 <span className="font-bold text-slate-900 block mt-1">Internal Audit Certification</span>
-                <span className="text-xs text-slate-500 font-mono">Consortium Compliance Desk</span>
+                <span className="text-xs text-slate-500 font-mono">Import Compliance Desk</span>
               </div>
 
               <div>

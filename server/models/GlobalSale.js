@@ -24,7 +24,13 @@ const GlobalSaleSchema = new mongoose.Schema({
   paymentStatus: { type: String, enum: ['PAID', 'PARTIAL', 'CREDIT'], default: 'PAID' },
   paidAmount: { type: Number, default: 0 },
   warranty: { type: String, default: "1-Year Comprehensive Warranty (Motor & PCB)" },
-  cancelled: { type: Boolean, default: false }
+  cancelled: { type: Boolean, default: false },
+  sourceOrderId: String,
+  sourceOrderLineId: String,
+  sourceOrderNo: String,
+  orderInvoiceNo: String,
+  sourceType: String
 }, { timestamps: true });
 
+GlobalSaleSchema.index({ sourceOrderId: 1 }, { sparse: true });
 module.exports = mongoose.model('GlobalSale', GlobalSaleSchema);

@@ -1,6 +1,6 @@
-﻿# Production deployment and rollback
+# Production deployment and rollback
 
-Use Node 22 and a MongoDB replica set or sharded cluster with a writable primary and majority writes. Confirm unique indexes with `node server/scripts/checkIntegrityIndexes.js` before enabling application traffic. This script only reads topology and index metadata and counts duplicate groups. Review any missing index or duplicate result before creating indexes. Automatic model/index setup is disabled in the running application. For an approved missing index with zero duplicate groups, use the reported collection and index key with `db.getCollection(collection).createIndex(key, { unique: true })` in the approved database administration session. Confirm the backup and rerun the preflight after creating the index.
+Use Node 22 and a MongoDB replica set or sharded cluster with a writable primary and majority writes. Confirm unique indexes with `node server/scripts/checkIntegrityIndexes.js` before enabling application traffic. This script only reads topology and index metadata and counts duplicate groups. Review any missing index or duplicate result before creating indexes. Automatic model/index setup is disabled in the running application. For an approved missing index with zero duplicate groups, use the reported collection, key and index options with `db.getCollection(collection).createIndex(key, options)` in the approved database administration session. Confirm the backup and rerun the preflight after creating the index.
 
 ## Runtime environment
 
@@ -26,6 +26,23 @@ Use Node 22 and a MongoDB replica set or sharded cluster with a writable primary
 6. With owner approval, deploy the API and client together during a maintenance window. Use `/api/system/health` for process liveness and `/api/system/readiness` for MongoDB readiness. `/api/system/status` exposes the public availability flag and database type.
 7. Review HTTP 503s, concurrency conflicts, rejected invalid requests and the Admin audit export after rollout. Keep the JSON files out of service configuration and scheduled jobs.
 
+## China operations release
+
+Use the full repository checkout for the API build. The API and Vite application share the pure reporting calculation in `client/src/utils/chinaFinance.js`. Deploy the matching API and client build in the same maintenance window. Missing China collections read as empty. The release requires no historical backfill or changes to existing stock or shipment records.
+
+Run `node server/scripts/checkIntegrityIndexes.js` against the restored staging database first. Review duplicate groups and add approved indexes through the MongoDB administration session. Use the following model index definitions as the manifest. The partial invoice lifecycle is represented by a sparse unique index because pending orders have no invoice number.
+
+| Collection | Unique indexes | Additional indexes |
+| --- | --- | --- |
+| `chinaoperationalexpenses` | `{ id: 1 }`, `{ expenseNo: 1 }` | `{ expenseDate: 1 }`, `{ category: 1 }`, `{ shipmentId: 1 }`, `{ status: 1, expenseDate: 1 }` |
+| `chinacustomerorders` | `{ id: 1 }`, `{ orderNo: 1 }`, `{ invoiceNo: 1 }` with `sparse: true` on the invoice index | `{ orderDate: 1 }`, `{ customerId: 1 }`, `{ orderStatus: 1, orderDate: -1 }` |
+| `chinainvoicerevisions` | `{ orderId: 1, revision: 1 }` | |
+| `globalsales` | Existing `{ id: 1 }` | `{ sourceOrderId: 1 }` with `sparse: true` |
+
+Rerun the preflight after creating indexes. Verify all three new workflows on an isolated transactional database using synthetic records. Confirm expense accrual versus cash outflow, order-link protections, mixed-SKU approval, ledger and invoice reconciliation, and authorized access by role. Confirm the shared expense ratios with the business when entering historical or first-time expenses.
+
 ## Rollback
 
 Temporarily stop business writes and preserve all records accepted after cutover. Take a fresh backup. Roll the frontend and backend forward to a corrected paired release or back to an owner-approved MongoDB-only release with documented compatibility for receipt lines, record versions and operation claims. The previous baseline contains automatic seeding and fallback behavior. Keep traffic paused if a safe paired rollback is unavailable. Preserve post-cutover transactions, receipt evidence and audit events before any targeted recovery. A restore over the current live database requires separate approval and a reviewed transaction replay plan.
+
+After the first order approval, preserve `chinacustomerorders`, `chinainvoicerevisions`, linked `globalsales`, `chinaoperationalexpenses` and `integrityrecords` together. A compatible API must retain the guard against independent mutations of linked sales, the existing stock derivation and the ability to read issued invoice and payment records. If a previous release lacks those protections, leave writes paused and roll forward with a compatible fix or a tested backport. Confirm that protected linked sales, approved-order receivables, invoice numbers and expense totals reconcile before re-enabling writes. Do not delete linked sales or adjust gross stock as a rollback mechanism.

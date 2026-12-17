@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { Scale, PlusCircle, ArrowDownRight, History, Calendar, DollarSign, Wallet, Sparkles, Building2, Edit3, Trash2, AlertTriangle } from 'lucide-react';
 import { formatLKR } from '../../utils/formatters';
+import { businessDay } from '../../utils/chinaFinance';
+import { ChinaPrint } from './ChinaImport/ChinaOperationControls';
+import { button } from './ChinaImport/chinaOperationState';
 
 export function GlobalPartnerSettlement({
   metrics = {},
@@ -14,6 +17,7 @@ export function GlobalPartnerSettlement({
   const canManage = currentUser?.role === 'ADMIN' || currentUser?.role === 'PARTNER' || true;
   // Two-step inline confirm (no window.confirm)
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [showReport, setShowReport] = useState(false);
 
   const profitAnujaya = metrics.profitAnujaya !== undefined ? metrics.profitAnujaya : (metrics.partnerShare || 0);
   const profitGlobal = metrics.profitGlobal !== undefined ? metrics.profitGlobal : (metrics.partnerShare || 0);
@@ -41,21 +45,43 @@ export function GlobalPartnerSettlement({
           </div>
         </div>
 
-        {canManage && (
-          <button
+        <div className="flex flex-wrap gap-2">
+          <button className={button} onClick={() => setShowReport(true)}>Print settlement summary</button>
+          {canManage && <button
             onClick={onOpenDisburseModal}
             className="bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-500 hover:from-emerald-500 hover:to-teal-400 text-white text-xs font-bold px-4 py-2.5 rounded-xl shadow-lg shadow-emerald-950/60 transition flex items-center gap-2"
           >
             <PlusCircle className="w-4 h-4" />
             <span>Log Capital Draw</span>
-          </button>
-        )}
+          </button>}
+        </div>
       </div>
 
+      {metrics.operating && <div className="glass-card space-y-2 rounded-xl border border-carbon-800 p-4 text-sm text-slate-300">
+        <p>All-time operating expenses · Anujaya {formatLKR(metrics.operating.anujaya)} · Global {formatLKR(metrics.operating.global)}</p>
+        <p>Partner balances reflect allocated expenses and recorded draws. Cash reserve estimate {formatLKR(metrics.cashReserve)} uses opening capital, recorded customer receipts, draws and expense payments.</p>
+        {metrics.operating.unallocated > 0 && <p role="status" className="font-bold text-amber-300">
+          {formatLKR(metrics.operating.unallocated)} in operating expenses awaits allocation. Confirm responsibility before finalizing partner balances.
+        </p>}
+      </div>}
+      {showReport && <ChinaPrint title="Partner settlement summary" onClose={() => setShowReport(false)}>
+        <p>All-time balances · Generated {businessDay()}</p>
+        <table className="w-full text-left">
+          <thead><tr>{['Partner', 'Allocated operating expenses', 'Adjusted profit', 'Recorded draws', 'Balance'].map(heading =>
+            <th key={heading} className="border p-2">{heading}</th>)}</tr></thead>
+          <tbody>{[
+            ['Anujaya Enterprises', metrics.operating?.anujaya, profitAnujaya, metrics.drawAnujaya, metrics.balAnujaya],
+            ['Global Enterprises', metrics.operating?.global, profitGlobal, metrics.drawGlobal, metrics.balGlobal]
+          ].map(([name, ...values]) => <tr key={name}><th className="border p-2">{name}</th>
+            {values.map((value, index) => <td className="border p-2" key={index}>{formatLKR(value)}</td>)}</tr>)}</tbody>
+        </table>
+        <p>Business net profit {formatLKR(metrics.netProfit)} · Unallocated operating expenses {formatLKR(metrics.operating?.unallocated)}</p>
+        {metrics.operating?.unallocated > 0 && <p>Confirm responsibility for unallocated expenses before finalizing partner balances.</p>}
+      </ChinaPrint>}
       {/* Consortium Policy Allocation Summary Banner */}
       <div className="glass-card p-5 rounded-3xl border border-carbon-700/80 grid grid-cols-1 sm:grid-cols-3 gap-4 font-mono text-xs shadow-lg">
         <div className="p-3.5 rounded-2xl bg-carbon-900/80 border border-carbon-800 space-y-1">
-          <span className="text-slate-400 text-[10px] uppercase font-bold block">Total Consortium Realized Profit</span>
+          <span className="text-slate-400 text-[10px] uppercase font-bold block">Net profit after operational expenses</span>
           <div className="text-base font-black text-white">{formatLKR(metrics.netProfit || 0)}</div>
           <span className="text-[10px] text-slate-500">Across all completed dispatches</span>
         </div>
