@@ -1,4 +1,6 @@
-﻿# Regression test results
+# Regression test results
+
+The multi-branch spare parts release extends this suite. See [Spare parts test results](SPARE_PARTS_TEST_RESULTS.md) for the latest run and browser artifacts.
 
 Verified on 13 December 2026 on Windows with Node 22, a disposable MongoDB 8.0.12 loopback replica set, and headless Chromium. The suite creates its own database, builds indexes, stores synthetic fixtures, and stops its server and browser processes when finished.
 

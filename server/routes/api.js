@@ -52,6 +52,8 @@ const {
 } = require('../services/authService');
 
 require('./chinaOperations')(router, respondError, mutationContext);
+const spareParts = require('./spareParts');
+router.use('/spare-parts', spareParts.routes(respondError, mutationContext));
 
 // ================= AUTHENTICATION =================
 router.post('/auth/login', loginRateLimiter, async (req, res) => {
@@ -643,14 +645,14 @@ router.get('/system/export-audit', requireAuth, requireAdmin, async (req, res) =
     const [
       globalMachines, globalSales, globalDisbursements, globalConfig,
       localMachines, localCustomers, localPayments, localPartners, localExpenses, localConfig, integrityEvents,
-      operationalExpenses, customerOrders, invoiceRevisions
+      operationalExpenses, customerOrders, invoiceRevisions, sparePartsData
     ] = await Promise.all([
       store.getGlobalMachines(), store.getGlobalSales(), store.getGlobalDisbursements(), store.getGlobalConfig(),
       store.getLocalMachines(), store.getLocalCustomers(), store.getLocalPayments(), store.getLocalPartners(),
       store.getLocalExpenses(), store.getLocalConfig(), store.getIntegrityEvents(),
       chinaExpenses.list(),
       require('../services/chinaCustomerOrders').list({}, true),
-      require('../models/ChinaInvoiceRevision').find().lean()
+      require('../models/ChinaInvoiceRevision').find().lean(), spareParts.auditExport()
     ]);
 
     res.json({
@@ -665,6 +667,7 @@ router.get('/system/export-audit', requireAuth, requireAdmin, async (req, res) =
         operationalExpenses, customerOrders, invoiceRevisions
       },
       integrityEvents,
+      spareParts: sparePartsData,
       localRentalModule: {
         machines: localMachines,
         customers: localCustomers,

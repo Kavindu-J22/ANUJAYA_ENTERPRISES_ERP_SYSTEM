@@ -41,6 +41,27 @@ Run `node server/scripts/checkIntegrityIndexes.js` against the restored staging 
 
 Rerun the preflight after creating indexes. Verify all three new workflows on an isolated transactional database using synthetic records. Confirm expense accrual versus cash outflow, order-link protections, mixed-SKU approval, ledger and invoice reconciliation, and authorized access by role. Confirm the shared expense ratios with the business when entering historical or first-time expenses.
 
+## Spare parts release
+
+Deploy the paired API and client. Use the existing transactional MongoDB primary and the application signing secret. Leave optional `SPARE_KOSGAMA_INITIAL_PIN` and `SPARE_AVISSAWELLA_INITIAL_PIN` unset when Local Admin will set the initial credentials. If using deployment secrets for temporary bootstrap, remove them after first-login setup. Review the existing secure restore and backup procedure before enabling the feature.
+
+Provision indexes from `server/models/spareParts.js`. Run the existing read-only `server/scripts/checkIntegrityIndexes.js` against the restored staging database to verify the unique constraints.
+
+| Collection | Indexes beyond MongoDB's default ID index |
+| --- | --- |
+| `spareparts` | Unique `id`, `sku`, sparse unique `barcode`, and `{ category: 1, brand: 1 }` |
+| `sparepartstocks` | Unique `{ yard: 1, productId: 1 }` |
+| `sparepartstockmovements` | Unique `id`, `{ productId: 1, yard: 1, createdAt: -1 }`, `{ yard: 1, businessDate: 1 }`, and `transactionId` |
+| `sparepartinventoryevents` | Unique `id` |
+| `sparepartsales` | Unique `id` and `billNo`, and `{ yard: 1, date: -1 }` |
+| `sparepartsalereturns` | Unique `id`, `saleId`, and `{ yard: 1, postingDate: 1 }` |
+| `sparepartyardsessions` and `sparepartauthattempts` | TTL index on `expiresAt` with `expireAfterSeconds: 0` |
+| `sparepartyardauths` | Yard identity is the collection's built-in unique ID |
+
+Verify both yard identities, the expiry indexes, the inventory reconciliation, and a test print in staging. The spare-parts release adds collections without requiring a historical backfill.
+
+For rollback after transactional use, freeze spare-parts writes and retain the catalog, balances, receipt and movement history, sale returns, authentication records and their audit events together in the verified backup. Retain all POS bill numbers and transaction references. Resume the previous ERP with spare-parts access disabled if rolling back the paired release. Restore POS service only with a compatible version that preserves the existing ledger and valid operation keys. Keep the following China order protection during any rollback.
+
 ## Rollback
 
 Temporarily stop business writes and preserve all records accepted after cutover. Take a fresh backup. Roll the frontend and backend forward to a corrected paired release or back to an owner-approved MongoDB-only release with documented compatibility for receipt lines, record versions and operation claims. The previous baseline contains automatic seeding and fallback behavior. Keep traffic paused if a safe paired rollback is unavailable. Preserve post-cutover transactions, receipt evidence and audit events before any targeted recovery. A restore over the current live database requires separate approval and a reviewed transaction replay plan.

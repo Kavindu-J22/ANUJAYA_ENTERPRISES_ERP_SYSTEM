@@ -929,6 +929,421 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       }
     });
 
+  const spareAdmin = '/spare-parts/admin';
+  const spareYard = '/spare-parts/yard';
+  const spareAuth = '/spare-parts/auth';
+  const spareModels = require('../models/spareParts');
+  const { businessDay: spareDay } = require('../services/sparePartInventory');
+  const spareCredentials = {
+    KOSGAMA: { initial: '8' + String(require('node:crypto').randomInt(100, 1000)), secret: 'Test-Ksg-' + randomBytes(12).toString('hex') },
+    AVISSAWELLA: { initial: '9' + String(require('node:crypto').randomInt(100, 1000)), secret: 'Test-Avs-' + randomBytes(12).toString('hex') }
+  };
+  let kosgama, avissawella, partA, partB, paidSale;
+  const loginYard = (yard, credential, status = 200) => expectApi(status, 'POST', spareAuth + '/login', { yard, credential }, { token: null });
+  const central = () => expectApi(200, 'GET', spareAdmin + '/inventory');
+  const findPart = async sku => (await central()).find(part => part.sku === sku);
+  const createPart = (sku, opening, fields = {}) => expectApi(201, 'POST', spareAdmin + '/products', {
+    sku, name: 'Fixture ' + sku, category: 'Custom fixture category', purchasePrice: 100, wholesalePrice: 130, retailPrice: 150,
+    ...(opening && { opening: { date: spareDay(), ...opening } }), ...fields
+  });
+  const cartLine = (part, quantity, mode = 'Retail', expectedPrice = (mode === 'Retail' ? part.retailMinor : part.wholesaleMinor) / 100) =>
+    ({ productId: part.id, quantity, mode, expectedPrice });
+  const cashSale = (items, tendered = 10000) => ({ items, paymentMethod: 'Cash', tendered });
+  const limited = token => ({ token });
+
+  test('spare yard bootstrap, reset and session versions preserve legacy permissions', async () => {
+    for (const [yard, credentials] of Object.entries(spareCredentials)) {
+      process.env['SPARE_' + yard + '_INITIAL_PIN'] = credentials.initial;
+      const provisional = await loginYard(yard, credentials.initial);
+      assert.equal(provisional.user.setupRequired, true);
+      await expectApi(403, 'GET', spareYard + '/inventory', undefined, limited(provisional.token));
+      await expectApi(400, 'POST', spareAuth + '/setup',
+        { newPassword: credentials.initial, confirmPassword: credentials.initial }, limited(provisional.token));
+      await expectApi(200, 'POST', spareAuth + '/setup',
+        { newPassword: credentials.secret, confirmPassword: credentials.secret }, limited(provisional.token));
+      await expectApi(401, 'GET', spareAuth + '/session', undefined, limited(provisional.token));
+    }
+    await loginYard('AVISSAWELLA', spareCredentials.KOSGAMA.secret, 401);
+    kosgama = (await loginYard('KOSGAMA', spareCredentials.KOSGAMA.secret)).token;
+    avissawella = (await loginYard('AVISSAWELLA', spareCredentials.AVISSAWELLA.secret)).token;
+    for (const route of ['/global/sales', '/global/machines', '/global/china-customer-orders', '/global/china-operational-expenses',
+      '/global/china-shipments', '/global/disbursements', '/local/machines', '/local/customers', '/local/payments', '/local/config',
+      '/admin/company-settings', '/system/export-audit', spareAdmin + '/inventory', spareAdmin + '/yard-accounts']) {
+      await expectApi(401, 'GET', route, undefined, limited(kosgama));
+    }
+    await expectApi(403, 'GET', spareYard + '/inventory?yard=AVISSAWELLA', undefined, limited(kosgama));
+    await expectApi(403, 'GET', spareYard + '/inventory');
+    const partner = await expectApi(200, 'POST', '/auth/login', { role: 'PARTNER', pin: process.env.PARTNER_ACCESS_PIN });
+    await expectApi(200, 'GET', '/global/inventory', undefined, limited(partner.token));
+    await expectApi(403, 'GET', spareAdmin + '/inventory', undefined, limited(partner.token));
+    const accounts = await expectApi(200, 'GET', spareAdmin + '/yard-accounts');
+    assert.ok(accounts.every(account => account.configured && !account.setupRequired));
+    assert.ok(accounts.every(account => !Object.hasOwn(account, 'passwordHash')));
+    for (const account of accounts) {
+      const credentials = spareCredentials[account.yard];
+      const next = 'Replacement-' + randomBytes(12).toString('hex');
+      const oldToken = account.yard === 'KOSGAMA' ? kosgama : avissawella;
+      await expectApi(200, 'POST', spareAdmin + '/yard-accounts/' + account.yard + '/change-password',
+        { revision: account.revision, enabled: true, currentPassword: process.env.ADMIN_INITIAL_PASSWORD,
+          newPassword: next, confirmPassword: next });
+      await expectApi(401, 'GET', spareAuth + '/session', undefined, limited(oldToken));
+      await loginYard(account.yard, credentials.secret, 401);
+      credentials.secret = next;
+      const nextToken = (await loginYard(account.yard, next)).token;
+      if (account.yard === 'KOSGAMA') {
+        kosgama = nextToken;
+        await expectApi(200, 'GET', spareAuth + '/session', undefined, limited(avissawella));
+      } else {
+        avissawella = nextToken;
+        await expectApi(200, 'GET', spareAuth + '/session', undefined, limited(kosgama));
+      }
+    }
+    await mongoose.disconnect();
+    assert.equal(await connectDB(), true);
+    await expectApi(200, 'GET', spareAuth + '/session', undefined, limited(kosgama));
+  });
+
+  test('spare catalog allocates only incoming units and keeps inventory events atomic', async () => {
+    partA = await createPart('SP-BELT', { total: 50 }, { barcode: 'SPARE-FIXTURE-001' });
+    partB = await createPart('SP-NEEDLE', { total: 51 }, { purchasePrice: 80, retailPrice: 170 });
+    await createPart('SP-ONE-YARD', { total: 50, kosgama: 35, avissawella: 15 });
+    await createPart('SP-SECOND-ONLY', { total: 1, kosgama: 0, avissawella: 1 });
+    const target = await findPart(partA.sku);
+    assert.deepEqual(Object.values(target.balances).map(row => row.quantity), [25, 25]);
+    assert.equal((await findPart(partB.sku)).balances.KOSGAMA.quantity, 26);
+    assert.equal((await findPart('SP-ONE-YARD')).balances.KOSGAMA.quantity, 35);
+    for (const avissawella of [14, 16]) {
+      await expectApi(400, 'POST', spareAdmin + '/stock-receipts', { productId: partA.id, total: 50, kosgama: 35, avissawella,
+        purchasePrice: 100, date: spareDay() });
+    }
+    const receipt = { productId: partB.id, total: 20, kosgama: 4, avissawella: 16, purchasePrice: 100, date: spareDay() };
+    const key = randomUUID();
+    const posted = await expectApi(201, 'POST', spareAdmin + '/stock-receipts', receipt, { key });
+    assert.equal((await expectApi(201, 'POST', spareAdmin + '/stock-receipts', receipt, { key })).id, posted.id);
+    const before = await findPart(partB.sku);
+    assert.equal(before.quantity, 71);
+    assert.equal(before.balances.KOSGAMA.quantity, 30);
+    assert.equal(before.balances.KOSGAMA.valueMinor, 26 * 8000 + 4 * 10000);
+    const transfer = { productId: partB.id, source: 'KOSGAMA', destination: 'AVISSAWELLA', quantity: 10,
+      date: spareDay(), reason: 'Synthetic branch transfer' };
+    const moved = await expectApi(201, 'POST', spareAdmin + '/stock-transfers', transfer);
+    assert.equal(moved.valueMinor, Math.floor(before.balances.KOSGAMA.valueMinor * 10 / 30));
+    const after = await findPart(partB.sku);
+    assert.equal(after.quantity, before.quantity);
+    assert.equal(after.balances.AVISSAWELLA.valueMinor, before.balances.AVISSAWELLA.valueMinor + moved.valueMinor);
+    await expectApi(409, 'POST', spareAdmin + '/stock-transfers', { ...transfer, quantity: 1000 });
+    await expectApi(401, 'POST', spareAdmin + '/stock-adjustments', {}, limited(kosgama));
+    const stockRows = await expectApi(200, 'GET', spareYard + '/inventory', undefined, limited(kosgama));
+    assert.equal(stockRows.some(row => row.sku === 'SP-SECOND-ONLY'), false);
+    assert.ok(stockRows.every(row => !row.balances && !Object.hasOwn(row, 'supplier') && !Object.hasOwn(row, 'purchaseMinor')));
+    const other = await expectApi(200, 'GET', spareYard + '/inventory', undefined, limited(avissawella));
+    assert.equal(other.find(row => row.sku === 'SP-SECOND-ONLY').quantity, 1);
+
+    const movement = spareModels.Movement.create;
+    let calls = 0;
+    spareModels.Movement.create = async function (...args) {
+      if (++calls === 2) throw new Error('Synthetic receipt failure');
+      return movement.apply(this, args);
+    };
+    try {
+      await expectApi(500, 'POST', spareAdmin + '/stock-receipts', { ...receipt, kosgama: 10, avissawella: 10 });
+    } finally {
+      spareModels.Movement.create = movement;
+    }
+    assert.deepEqual((await findPart(partB.sku)).balances, after.balances);
+  });
+
+  test('multi-item checkout is authoritative, idempotent and isolated by yard', async () => {
+    const payload = cashSale([cartLine(partA, 3), cartLine(partA, 1), cartLine(partB, 2, 'Wholesale')], 1000);
+    const key = randomUUID();
+    paidSale = await expectApi(201, 'POST', spareYard + '/sales', payload, { token: kosgama, key });
+    assert.equal((await expectApi(201, 'POST', spareYard + '/sales', payload, { token: kosgama, key })).id, paidSale.id);
+    assert.equal(paidSale.revenueMinor, 86000);
+    assert.equal(paidSale.paidMinor, 86000);
+    assert.equal(paidSale.changeMinor, 14000);
+    assert.equal(paidSale.lines.length, 3);
+    const afterK = await findPart(partA.sku);
+    assert.equal(afterK.balances.KOSGAMA.quantity, 21);
+    assert.equal(afterK.balances.AVISSAWELLA.quantity, 25);
+    const av = await expectApi(201, 'POST', spareYard + '/sales', {
+      items: [cartLine(partA, 3)], paymentMethod: 'Card', paid: 450, paymentReference: 'SYNTHETIC-CARD'
+    }, limited(avissawella));
+    assert.equal((await findPart(partA.sku)).quantity, 43);
+    assert.equal((await findPart(partA.sku)).balances.AVISSAWELLA.quantity, 22);
+    await expectApi(404, 'GET', spareYard + '/sales/' + av.id + '/bill', undefined, limited(kosgama));
+    await expectApi(404, 'GET', spareYard + '/sales/' + paidSale.id, undefined, limited(avissawella));
+    const billEndpoint = spareYard + '/sales/' + paidSale.id + '/bill';
+    const bill = await expectApi(200, 'GET', billEndpoint, undefined, limited(kosgama));
+    assert.equal(bill.billNo, paidSale.billNo);
+    assert.ok(bill.lines.every(line => !('costMinor' in line)));
+    await expectApi(400, 'POST', spareYard + '/sales', { ...payload, yard: 'AVISSAWELLA' }, limited(kosgama));
+    await expectApi(409, 'POST', spareYard + '/sales', cashSale([cartLine(partA, 1, 'Retail', 1)]), limited(kosgama));
+    await expectApi(400, 'POST', spareYard + '/sales', cashSale([cartLine(partA, 1)], 1), limited(kosgama));
+    await expectApi(409, 'POST', spareYard + '/sales', cashSale([cartLine(partA, 1), cartLine(partB, 1000)]), limited(kosgama));
+    assert.deepEqual((await expectApi(200, 'GET', billEndpoint, undefined, limited(kosgama))), bill);
+    assert.equal((await findPart(partA.sku)).quantity, 43);
+    const race = await createPart('SP-RACE', { total: 2, kosgama: 2, avissawella: 0 });
+    const results = await Promise.all(Array.from({ length: 2 }, () =>
+      api('POST', spareYard + '/sales', cashSale([cartLine(race, 2)]), limited(kosgama))));
+    assert.deepEqual(results.map(result => result.status).sort(), [201, 409]);
+    assert.equal((await findPart(race.sku)).quantity, 0);
+
+    const movement = spareModels.Movement.create;
+    let writes = 0;
+    spareModels.Movement.create = async function (...args) {
+      if (++writes === 2) throw new Error('Synthetic checkout failure');
+      return movement.apply(this, args);
+    };
+    try {
+      await expectApi(500, 'POST', spareYard + '/sales', payload, limited(kosgama));
+    } finally {
+      spareModels.Movement.create = movement;
+    }
+    assert.equal((await findPart(partA.sku)).quantity, 43);
+  });
+
+  test('spare returns, valuation and profit reports retain historical prices and payments', async () => {
+    const edit = { sku: partA.sku, barcode: partA.barcode, name: 'Updated fixture belt', category: partA.category,
+      purchasePrice: 200, retailPrice: 180, wholesalePrice: 140, revision: partA.revision };
+    const current = await expectApi(200, 'PUT', spareAdmin + '/products/' + partA.id, edit);
+    assert.equal((await findPart(partA.sku)).quantity, 43);
+    const original = await expectApi(200, 'GET', spareYard + '/sales/' + paidSale.id, undefined, limited(kosgama));
+    assert.equal(original.lines.find(line => line.productId === partA.id).unitPriceMinor, 15000);
+    assert.equal(original.lines.find(line => line.productId === partA.id).unitCostMinor, 10000);
+    const line = original.lines.find(line => line.productId === partA.id && line.quantity === 3);
+    const payload = { revision: original.revision, type: 'RETURN', date: spareDay(), reason: 'Synthetic return',
+      lines: [{ lineId: line.id, quantity: 1, sellable: true }] };
+    const key = randomUUID();
+    const endpoint = spareAdmin + '/sales/' + paidSale.id + '/returns';
+    const correction = await expectApi(201, 'POST', endpoint, payload, { key });
+    await expectApi(201, 'POST', endpoint, payload, { key });
+    assert.equal(correction.refundedMinor, 0);
+    assert.equal((await findPart(partA.sku)).quantity, 44);
+    await expectApi(200, 'POST', spareAdmin + '/returns/' + correction.id + '/refunds',
+      { amount: 150, revision: correction.revision, date: spareDay(), method: 'Cash' });
+    await expectApi(409, 'POST', endpoint, { ...payload, revision: 2, lines: [{ lineId: line.id, quantity: 3, sellable: true }] });
+    await expectApi(201, 'POST', endpoint, { ...payload, revision: 2, lines: [{ lineId: line.id, quantity: 1, sellable: false }] });
+    assert.equal((await findPart(partA.sku)).quantity, 44);
+    const single = (await expectApi(200, 'GET', spareYard + '/sales', undefined, limited(avissawella))).rows[0];
+    await expectApi(401, 'POST', spareAdmin + '/sales/' + single.id + '/returns', {}, limited(avissawella));
+    const voided = await expectApi(201, 'POST', spareAdmin + '/sales/' + single.id + '/returns', { type: 'VOID',
+      revision: single.revision, date: spareDay(), reason: 'Voided fixture',
+      lines: single.lines.map(row => ({ lineId: row.id, quantity: row.quantity, sellable: true })) });
+    assert.equal(voided.revenueMinor, single.revenueMinor);
+    assert.equal((await findPart(partA.sku)).balances.AVISSAWELLA.quantity, 25);
+    const archive = await expectApi(200, 'DELETE', spareAdmin + '/products/' + partA.id, { revision: current.revision });
+    assert.equal(archive.archived, true);
+    assert.equal((await expectApi(200, 'GET', spareYard + '/sales/' + paidSale.id + '/bill', undefined, limited(kosgama))).billNo, paidSale.billNo);
+    const verify = await expectApi(200, 'GET', spareAdmin + '/reconciliation');
+    assert.deepEqual(verify.discrepancies, []);
+    const audit = await expectApi(200, 'GET', '/system/export-audit');
+    assert.ok(audit.spareParts.inventoryEvents.length);
+    assert.ok(audit.spareParts.corrections.length);
+    assert.ok(audit.integrityEvents.some(event => event.kind === 'spare.yard-credential.reset'));
+    assert.doesNotMatch(JSON.stringify(audit), /passwordHash|tokenSecret/);
+  });
+
+  test('monthly maintenance sums separate positive yard months and retains losses', async () => {
+    const monthFixture = (yard, date, revenueMinor, costMinor) => ({
+      id: randomUUID(), billNo: randomUUID(), yard, date, revenueMinor, costMinor, status: 'COMPLETED', quantity: 1,
+      paymentMethod: 'Cash', lines: [{ mode: 'Retail', quantity: 1, revenueMinor, costMinor }]
+    });
+    await spareModels.Sale.create([
+      monthFixture('KOSGAMA', '2031-01-04', 25000000, 15000000),
+      monthFixture('AVISSAWELLA', '2031-01-04', 35000000, 20000000),
+      monthFixture('KOSGAMA', '2031-02-05', 10000, 810000)
+    ]);
+    const summary = await expectApi(200, 'GET', spareAdmin + '/reports?start=2031-01-01&end=2031-02-28');
+    assert.equal(summary.combined.maintenanceMinor, 1250000);
+    assert.equal(summary.yards.KOSGAMA.finalMinor, 8700000);
+    assert.equal(summary.yards.AVISSAWELLA.finalMinor, 14250000);
+    assert.equal(summary.monthly.find(row => row.month === '2031-02').maintenanceMinor, 0);
+    const partial = await expectApi(200, 'GET', spareYard + '/profit?start=2031-01-04&end=2031-01-05', undefined, limited(kosgama));
+    assert.deepEqual(Object.keys(partial.yards), ['KOSGAMA']);
+    assert.equal(partial.monthly[0].partial, true);
+    assert.equal(partial.combined.maintenanceMinor, 500000);
+  });
+
+  test('Chromium runs the yard POS, prints both paper sizes, and changes the shared Admin password',
+    { skip: !process.env.ERP_TEST_CHROMIUM, timeout: 90000 }, async () => {
+      const { startBrowser } = require('../test-support/chromiumSmoke');
+      const browser = await startBrowser(process.env.ERP_TEST_CHROMIUM, path.join(directory, 'spare-browser'));
+      const artifact = process.env.ERP_TEST_SPARE_ARTIFACTS;
+      async function capture(name) {
+        if (!artifact) return;
+        await fs.mkdir(artifact, { recursive: true });
+        const { data } = await browser.command('Page.captureScreenshot', { format: 'png' });
+        await fs.writeFile(path.join(artifact, name + '.png'), Buffer.from(data, 'base64'));
+      }
+      const input = async (selector, value) => {
+        const element = 'document.querySelector(' + JSON.stringify(selector) + ')';
+        await browser.waitFor('Boolean(' + element + ')');
+        await browser.evaluate(`(() => {
+          const node = ${element};
+          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, ${JSON.stringify(value)});
+          node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+        })()`);
+      };
+      const url = base.replace(/\/api$/, '');
+      const printDocument = "document.querySelector('#printable-document')";
+      const newAdminPassword = 'Test-Admin-' + randomBytes(12).toString('hex') + '!';
+      const oldAdminPassword = process.env.ADMIN_INITIAL_PASSWORD;
+      let changedAdminPassword = false;
+      try {
+        const part = await createPart('SP-BROWSER', { total: 12 }, { barcode: 'SYNTHETIC-BARCODE', name: 'Fixture browser bearing' });
+        await browser.command('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await browser.command('Page.navigate', { url });
+        await browser.click('Local ERP');
+        await input('#erp-login-credential', oldAdminPassword);
+        await browser.click('Authenticate & Enter ERP');
+        await browser.click('Spare Parts Inventory');
+        await browser.waitFor("document.body.innerText.includes('Fixture browser bearing')");
+        await capture('central-inventory');
+        await browser.click('Company Settings');
+        await browser.waitFor("document.body.innerText.includes('Spare Parts Login Management')");
+        await capture('yard-login-settings');
+        await browser.evaluate("document.querySelector('button[title=\"Logout User\"]').click()");
+        await browser.waitFor("Boolean(document.querySelector('#erp-login-credential'))");
+        await browser.click('Spare Parts');
+        await input('#erp-login-credential', spareCredentials.KOSGAMA.secret);
+        await browser.click('Sign in to Spare Parts');
+        await browser.click('Cashier POS');
+        await browser.waitFor("document.body.innerText.includes('Fixture browser bearing')");
+        assert.doesNotMatch(await browser.evaluate('document.body.innerText'), /Rental Operations|Company Settings|Avissawella Yard/);
+        await input("input[placeholder='Scan and press Enter']", 'SYNTHETIC-BARCODE');
+        await browser.evaluate("document.querySelector('input[placeholder=\"Scan and press Enter\"]').form.requestSubmit()");
+        await browser.waitFor("Boolean(document.querySelector('input[aria-label=\"Quantity for Fixture browser bearing\"]'))");
+        await browser.evaluate("document.querySelector('button[aria-label=\"Increase Fixture browser bearing\"]').click()");
+        await input('#pos-payment', '400');
+        await capture('kosgama-pos');
+        await browser.click('Complete sale & preview bill');
+        await browser.waitFor(printDocument + "?.innerText.includes('Sales Receipt')");
+        const text = await browser.evaluate(printDocument + '.innerText');
+        assert.match(text, /ANUJAYA ENTERPRISES/);
+        assert.match(text, /Kosgama Yard/);
+        assert.match(text, /100\.00/);
+        assert.doesNotMatch(text, /COGS|profit|maintenance/);
+        const dimensions = async expectedWidth => {
+          const { data } = await browser.command('Page.printToPDF', { preferCSSPageSize: true, printBackground: true });
+          const pdf = Buffer.from(data, 'base64');
+          const width = Number(/\/MediaBox\s*\[0 0 ([\d.]+)/.exec(pdf.toString('latin1'))?.[1]);
+          assert.ok(Math.abs(width - expectedWidth) < 2, 'PDF page width is ' + width);
+          return pdf;
+        };
+        const thermal = await dimensions(226.77);
+        await capture('thermal-receipt');
+        await input('select:has(option[value=thermal])', 'A4');
+        await browser.waitFor(printDocument + "?.innerText.includes('Commercial Invoice')");
+        const a4 = await dimensions(595.28);
+        if (artifact) {
+          await fs.writeFile(path.join(artifact, 'thermal-receipt.pdf'), thermal);
+          await fs.writeFile(path.join(artifact, 'a4-invoice.pdf'), a4);
+        }
+        await browser.click('Close preview');
+        await browser.click('Sales History');
+        await browser.waitFor("document.body.innerText.includes('KSG-POS-')");
+        await browser.click('Sign out');
+        await browser.waitFor("Boolean(document.querySelector('#erp-login-credential'))");
+        await browser.click('Spare Parts');
+        await input('select', 'AVISSAWELLA');
+        await input('#erp-login-credential', spareCredentials.AVISSAWELLA.secret);
+        await browser.click('Sign in to Spare Parts');
+        await browser.click('Spare Parts Inventory');
+        await browser.waitFor("document.body.innerText.includes('Fixture browser bearing')");
+        assert.match(await browser.evaluate('document.body.innerText'), /Avissawella Yard/);
+        await browser.click('Sign out');
+        await browser.waitFor("Boolean(document.querySelector('#erp-login-credential'))");
+        await browser.click('Global ERP');
+        await input('#erp-login-credential', oldAdminPassword);
+        await browser.click('Authenticate & Enter ERP');
+        await browser.click('Company Settings');
+        await browser.waitFor("Boolean(document.querySelector('#admin-current-password'))");
+        await input('#admin-current-password', oldAdminPassword);
+        await input('#admin-new-password', newAdminPassword);
+        await input('#admin-confirm-password', newAdminPassword);
+        await browser.evaluate("document.querySelector('#admin-current-password').form.requestSubmit()");
+        await browser.waitFor("Boolean(document.querySelector('#erp-login-credential')) && document.body.innerText.includes('Password changed successfully')");
+        changedAdminPassword = true;
+        await expectApi(401, 'GET', '/auth/session');
+        await expectApi(401, 'POST', '/auth/login', { role: 'ADMIN', path: 'local', password: oldAdminPassword });
+        const local = await expectApi(200, 'POST', '/auth/login', { role: 'ADMIN', path: 'local', password: newAdminPassword });
+        adminToken = local.token;
+        process.env.ADMIN_INITIAL_PASSWORD = newAdminPassword;
+        const final = await findPart(part.sku);
+        assert.equal(final.balances.KOSGAMA.quantity, 4);
+        assert.equal(final.balances.AVISSAWELLA.quantity, 6);
+        await expectApi(200, 'GET', spareAuth + '/session', undefined, limited(kosgama));
+      } finally {
+        if (changedAdminPassword) {
+          const login = await loginYard('KOSGAMA', spareCredentials.KOSGAMA.secret);
+          assert.equal(login.user.yard, 'KOSGAMA');
+        }
+        await browser.stop();
+      }
+    });
+
+  test('spare checkout, rate limits and yard credentials survive a server restart', async () => {
+    const item = await createPart('SP-PROFIT', { total: 20 });
+    const day = spareDay();
+    const period = '?start=' + day + '&end=' + day;
+    const before = (await expectApi(200, 'GET', spareYard + '/reports' + period, undefined, limited(kosgama))).combined;
+    const sale = await expectApi(201, 'POST', spareYard + '/sales',
+      cashSale([cartLine(item, 10)], 1500), limited(kosgama));
+    const after = (await expectApi(200, 'GET', spareYard + '/reports' + period, undefined, limited(kosgama))).combined;
+    assert.equal(after.revenueMinor - before.revenueMinor, 150000);
+    assert.equal(after.costMinor - before.costMinor, 100000);
+    assert.equal(after.profitMinor - before.profitMinor, 50000);
+    assert.equal(after.maintenanceMinor - before.maintenanceMinor, 2500);
+    assert.equal(after.finalMinor - before.finalMinor, 47500);
+
+    const port = await getPort();
+    const configuredDatabase = new URL(process.env.MONGO_URI);
+    assert.equal(configuredDatabase.hostname, '127.0.0.1');
+    assert.equal(configuredDatabase.pathname, '/' + testDatabase);
+    const child = spawn(process.execPath, [path.join(__dirname, '../server.js')], {
+      windowsHide: true, stdio: 'ignore', env: { ...process.env, PORT: String(port), ENABLE_ALERT_CRON: 'false' }
+    });
+    const root = 'http://127.0.0.1:' + port + '/api';
+    try {
+      let ready = false;
+      for (let index = 0; index < 40 && !ready && child.exitCode === null; index++) {
+        ready = (await fetch(root + '/system/readiness').catch(() => null))?.ok;
+        if (!ready) await delay(250);
+      }
+      assert.ok(ready);
+      const resume = await fetch(root + spareYard + '/sales/' + sale.id + '/bill', { headers: { Authorization: 'Bearer ' + kosgama } });
+      assert.equal(resume.status, 200);
+      assert.equal((await resume.json()).billNo, sale.billNo);
+      const login = await fetch(root + spareAuth + '/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ yard: 'AVISSAWELLA', credential: spareCredentials.AVISSAWELLA.secret }) });
+      assert.equal(login.status, 200);
+      assert.equal((await login.json()).user.setupRequired, false);
+    } finally {
+      if (child.exitCode === null) {
+        const exited = new Promise(resolve => child.once('exit', resolve));
+        child.kill();
+        await exited;
+      }
+    }
+
+    await mongoose.disconnect();
+    try {
+      await expectApi(503, 'POST', spareYard + '/sales', cashSale([cartLine(item, 1)]), limited(kosgama));
+    } finally {
+      assert.equal(await connectDB(), true);
+    }
+    assert.equal((await findPart(item.sku)).balances.KOSGAMA.quantity, 0);
+    const invalid = 'wrong-' + randomUUID();
+    let blocked = false;
+    for (let index = 0; index < 13 && !blocked; index++) {
+      const outcome = await api('POST', spareAuth + '/login', { yard: 'KOSGAMA', credential: invalid }, { token: null });
+      assert.ok([401, 429].includes(outcome.status));
+      blocked = outcome.status === 429;
+    }
+    assert.equal(blocked, true);
+    await expectApi(200, 'GET', spareAuth + '/session', undefined, limited(avissawella));
+  });
+
   test('Chromium keeps quantities stable across navigation, reload, outage and recovery',
     { skip: !process.env.ERP_TEST_CHROMIUM }, async () => {
       const { startBrowser } = require('../test-support/chromiumSmoke');

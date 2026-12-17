@@ -23,7 +23,8 @@ import {
   Settings
 } from 'lucide-react';
 
-import { api } from './services/api';
+import { api, spareApi } from './services/api';
+import { SparePartsAdmin, SparePartsPortal } from './components/spareParts/SparePartsPortal';
 import { Navbar } from './components/common/Navbar';
 import { LoginModal } from './components/common/LoginModal';
 import { CompanySettings } from './components/common/CompanySettings';
@@ -70,6 +71,26 @@ import { LocalRentalPartners } from './components/local/LocalRentalPartners';
 import { LocalReportsAnalytics } from './components/local/LocalReportsAnalytics';
 
 export default function App() {
+  const [spare, setSpare] = useState(() => Boolean(spareApi.getToken()));
+  const [notice, setNotice] = useState(null);
+  const openSpare = useCallback(token => {
+    api.clearAuthToken();
+    sessionStorage.removeItem('consortium_erp_user');
+    sessionStorage.removeItem('consortium_erp_path');
+    setNotice(null);
+    spareApi.setToken(token);
+    setSpare(true);
+  }, []);
+  const closeSpare = useCallback(message => {
+    spareApi.setToken('');
+    setNotice({ type: 'warning', message });
+    setSpare(false);
+  }, []);
+  return spare ? <SparePartsPortal onExit={closeSpare} /> :
+    <LegacyApp onSpareLogin={openSpare} initialNotice={notice} />;
+}
+
+function LegacyApp({ onSpareLogin, initialNotice }) {
   // Navigation & Authentication State (sessionStorage enforces login prompt on every new browser session / machine)
   const [currentUser, setCurrentUser] = useState(() => {
     try {
@@ -80,12 +101,13 @@ export default function App() {
         api.clearAuthToken();
         return null;
       }
-      return JSON.parse(saved);
+      const user = JSON.parse(saved);
+      return ['ADMIN', 'PARTNER'].includes(user?.role) ? user : null;
     } catch {
       return null;
     }
   });
-  const [authNotice, setAuthNotice] = useState(null);
+  const [authNotice, setAuthNotice] = useState(initialNotice);
 
   const [currentPath, setCurrentPath] = useState(() => {
     try {
@@ -250,6 +272,7 @@ export default function App() {
       if (!isCurrent()) return;
       if (!sessionRes.success || !sessionRes.user) throw new Error('Session verification unavailable.');
       const verifiedRole = sessionRes.user.role;
+      if (!['ADMIN', 'PARTNER'].includes(verifiedRole)) throw new Error('An ERP administrator or partner session is required.');
 
       if (verifiedRole === 'ADMIN') {
         const [
@@ -1607,6 +1630,8 @@ export default function App() {
           authNotice={authNotice}
           onClearNotice={() => setAuthNotice(null)}
           onLoginSuccess={handleLoginSuccess}
+          onSpareLogin={onSpareLogin}
+          onPathChange={handlePathChange}
         />
       </div>
     );
@@ -1818,6 +1843,12 @@ export default function App() {
                       {localMachines.length}
                     </span>
                   </button>
+
+                  {currentUser?.role === 'ADMIN' && <button type="button" onClick={() => setActiveLocalTab('spare_parts')}
+                    aria-pressed={activeLocalTab === 'spare_parts'}
+                    className={`flex w-full items-center gap-3 rounded-xl px-3.5 py-3 text-left font-bold ${activeLocalTab === 'spare_parts' ? 'border-l-4 border-emerald-400 bg-emerald-700/30 text-white' : 'text-slate-400 hover:bg-carbon-800 hover:text-white'}`}>
+                    <Warehouse className="h-4 w-4 shrink-0" /> Spare Parts Inventory
+                  </button>}
 
                   <button
                     onClick={() => setActiveLocalTab('customers')}
@@ -2350,8 +2381,12 @@ export default function App() {
                 />
               )}
 
+              {activeLocalTab === 'spare_parts' && currentUser?.role === 'ADMIN' && <SparePartsAdmin dataStale={dataStale} />}
+
               {activeLocalTab === 'company_settings' && currentUser?.role === 'ADMIN' && (
                 <CompanySettings
+                  showSpareAccounts
+                  dataStale={dataStale}
                   currentUser={currentUser}
                   localConfig={localConfig}
                   globalConfig={globalConfig}

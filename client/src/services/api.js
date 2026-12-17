@@ -3,6 +3,19 @@ export const BACKEND_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/
 export const API_BASE = BACKEND_URL ? `${BACKEND_URL}/api` : '/api';
 
 const TOKEN_STORAGE_KEY = 'consortium_erp_token';
+const SPARE_TOKEN_KEY = 'spare_parts_token';
+let spareReadOnly = true;
+let spareExpired = null;
+let spareUnavailable = null;
+
+function getSpareToken() {
+  try { return sessionStorage.getItem(SPARE_TOKEN_KEY) || ''; } catch { return ''; }
+}
+
+function setSpareToken(token) {
+  if (token) sessionStorage.setItem(SPARE_TOKEN_KEY, token);
+  else sessionStorage.removeItem(SPARE_TOKEN_KEY);
+}
 let unauthorizedHandler = null;
 let unavailableHandler = null;
 let readOnly = true;
@@ -84,17 +97,26 @@ export function setUnauthorizedHandler(handler) {
 // Normalises ALL backend responses into { success: bool, data: any, status?: number }
 // so App.jsx can safely do `if (res.success) setState(res.data)`.
 async function req(url, options = {}) {
-  const token = getAuthToken();
+  const cashier = /\/spare-parts\/(?:yard|auth)\//.test(url);
+  const getToken = cashier ? getSpareToken : getAuthToken;
+  const locked = () => cashier ? spareReadOnly : readOnly;
+  const onUnavailable = () => {
+    if (cashier) {
+      spareReadOnly = true;
+      spareUnavailable?.();
+    } else markUnavailable();
+  };
+  const token = getToken();
   const method = options.method || 'GET';
   const mutation = method !== 'GET' && !url.includes('/auth/');
-  if (mutation && readOnly) return unavailable();
+  if (mutation && locked()) return unavailable();
 
   const headers = { ...(options.headers || {}) };
   if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
-  const fingerprint = mutation ? JSON.stringify([token, method, url, options.body]) : null;
+  const fingerprint = mutation && !url.endsWith('/change-password') ? JSON.stringify([token, method, url, options.body]) : null;
   const persistedKey = fingerprint ? await storageKey(fingerprint) : null;
   if (fingerprint) {
-    if (readOnly || token !== getAuthToken()) return unavailable();
+    if (locked() || token !== getToken()) return unavailable();
     const prior = pendingMutations.get(fingerprint);
     if (prior?.promise) return prior.promise;
     if (pendingMutations.size >= 100) {
@@ -110,9 +132,10 @@ async function req(url, options = {}) {
     try {
       const response = await fetch(url, { ...options, headers, cache: 'no-store', signal: AbortSignal.timeout(20000) });
       const json = await response.json().catch(() => null);
-      if (response.status === 503 && !url.includes('/auth/login')) markUnavailable();
-      if (response.status === 401 && token === getAuthToken() && !url.includes('/auth/login')) {
-        unauthorizedHandler?.(json);
+      if (response.status === 503 && !url.includes('/auth/login')) onUnavailable();
+      if (response.status === 401 && token === getToken() && !url.includes('/auth/login')) {
+        const onExpired = cashier ? spareExpired : unauthorizedHandler;
+        onExpired?.(json);
       }
       if (!response.ok || json?.success === false || json == null) {
         const message = json?.message || json?.error || `Invalid API response (HTTP ${response.status}).`;
@@ -130,7 +153,7 @@ async function req(url, options = {}) {
         ? { ...json, status: response.status }
         : { success: true, status: response.status, data: json };
     } catch (err) {
-      markUnavailable();
+      onUnavailable();
       return { success: false, error: err.message, message: err.message };
     } finally {
       if (fingerprint) {
@@ -161,6 +184,18 @@ function ensureObject(res) {
 }
 
 const J = { 'Content-Type': 'application/json' };
+
+export const spareApi = {
+  getToken: getSpareToken,
+  setToken: setSpareToken,
+  setReadOnly(value) { spareReadOnly = value; },
+  setHandlers(expired, unavailable) { spareExpired = expired; spareUnavailable = unavailable; },
+  async request(path, { method = 'GET', body, filters = {} } = {}) {
+    const params = new URLSearchParams(Object.entries(filters).filter(([, value]) => value !== undefined && value !== ''));
+    return req(`${API_BASE}/spare-parts/${path}${params.size ? '?' + params : ''}`,
+      { method, ...(body !== undefined && { headers: J, body: JSON.stringify(body) }) });
+  }
+};
 
 export const api = {
   getAuthToken,
