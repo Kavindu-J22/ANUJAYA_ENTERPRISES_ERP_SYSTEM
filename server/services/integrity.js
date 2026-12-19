@@ -52,24 +52,13 @@ function modelFields(model, data, excluded = []) {
   return clean;
 }
 
-async function transaction(work, trace) {
-  trace?.stage('transaction.availability');
+async function withSession(work, trace, options) {
+  trace?.stage('session.availability');
   if (!isMongoConnected()) throw databaseUnavailable();
   trace?.stage('session.start');
-  const session = await mongoose.startSession();
+  const session = await mongoose.startSession(options);
   try {
-    trace?.stage('transaction.start');
-    const execute = trace ? async () => {
-      const result = await work(session);
-      trace.stage('transaction.complete');
-      return result;
-    } : () => work(session);
-    return await session.withTransaction(execute, {
-      readConcern: { level: 'snapshot' },
-      writeConcern: { w: 'majority' },
-      readPreference: 'primary',
-      timeoutMS: 15000
-    });
+    return await work(session);
   } catch (error) {
     if (trace) trace.failedOperation = trace.operation;
     throw error;
@@ -83,6 +72,43 @@ async function transaction(work, trace) {
     }
     trace?.stage('response');
   }
+}
+
+const snapshotBudgetMs = 15000;
+
+function transaction(work, trace) {
+  return withSession(session => {
+    trace?.stage('transaction.start');
+    const execute = trace ? async () => {
+      const result = await work(session);
+      trace.stage('transaction.complete');
+      return result;
+    } : () => work(session);
+    return session.withTransaction(execute, {
+      readConcern: { level: 'snapshot' },
+      writeConcern: { w: 'majority' },
+      readPreference: 'primary',
+      timeoutMS: snapshotBudgetMs
+    });
+  }, trace);
+}
+
+function readInventorySnapshot(work, trace) {
+  // Both sequential reads share the session's atClusterTime. Avoid inheriting
+  // the driver's transaction timeout context on multi-batch read cursors.
+  return withSession(async session => {
+    const signal = AbortSignal.timeout(snapshotBudgetMs);
+    try {
+      const result = await work(session, { signal, maxTimeMS: snapshotBudgetMs });
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (signal.aborted) {
+        throw new mongoose.mongo.MongoOperationTimeoutError('Inventory snapshot deadline exceeded.', { cause: error });
+      }
+      throw error;
+    }
+  }, trace, { snapshot: true });
 }
 
 function stableJson(value) {
@@ -149,4 +175,4 @@ function getAuditEvents(limit) {
   return Record.find({ movement: { $exists: true } }).sort({ at: -1 }).limit(limit).lean();
 }
 
-module.exports = { getAuditEvents, fail, numeric, cleanFields, modelFields, transaction, runMutation, lockLocalInventory, lockChinaCosts };
+module.exports = { getAuditEvents, fail, numeric, cleanFields, modelFields, transaction, readInventorySnapshot, runMutation, lockLocalInventory, lockChinaCosts };

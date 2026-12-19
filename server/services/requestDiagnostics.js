@@ -7,6 +7,7 @@ const errorName = error => /^[A-Za-z]{1,64}(?:Error|Exception)$/.test(error?.nam
   ? error.name : undefined;
 const labels = ['TransientTransactionError', 'UnknownTransactionCommitResult', 'RetryableWriteError',
   'NoWritesPerformed', 'ResetPool', 'InterruptInUseConnections'];
+const rentalReads = new Set(['/local/rental-ledger', '/local/customers', '/local/payments', '/local/config', '/alerts/overview']);
 
 function beginRequest(req, res, next) {
   const requestId = randomUUID();
@@ -23,6 +24,67 @@ function beginRequest(req, res, next) {
     },
     get operation() { return operation; }
   };
+  if (req.method === 'GET' && rentalReads.has(req.path)) {
+    const route = req.path;
+    const controller = new AbortController();
+    const deadline = AbortSignal.timeout(17000);
+    const signal = AbortSignal.any([controller.signal, deadline]);
+    const measurements = {};
+    const counts = {};
+    const addDuration = (name, start) => {
+      measurements[name] = (measurements[name] || 0) + performance.now() - start;
+    };
+    Object.assign(trace, {
+      counts,
+      readOptions: { signal, maxTimeMS: 15000 },
+      async measure(name, read) {
+        const start = performance.now();
+        try {
+          signal.throwIfAborted();
+          return await read();
+        } catch (error) {
+          trace.failedOperation ||= name;
+          if (deadline.aborted && !controller.signal.aborted) {
+            throw Object.assign(new Error('Rental read deadline exceeded.', { cause: error }), { status: 504 });
+          }
+          throw error;
+        } finally {
+          addDuration(name, start);
+        }
+      },
+      measureSync(name, work) {
+        const start = performance.now();
+        try {
+          return work();
+        } catch (error) {
+          trace.failedOperation ||= name;
+          throw error;
+        } finally {
+          addDuration(name, start);
+        }
+      }
+    });
+    const finish = closed => {
+      trace.stage('response.finish');
+      console.info(JSON.stringify({
+        event: 'api.rental_read',
+        requestId,
+        route,
+        status: closed && !res.headersSent ? 499 : res.statusCode,
+        headersSent: res.headersSent,
+        closed,
+        deadlineExceeded: deadline.aborted,
+        durationMs: round(performance.now() - started),
+        timingsMs,
+        workMs: Object.fromEntries(Object.entries(measurements).map(([key, value]) => [key, round(value)])),
+        counts,
+        jsonBytes: trace.jsonBytes
+      }));
+      controller.abort();
+    };
+    res.once('finish', () => finish(false));
+    res.once('close', () => { if (!res.writableFinished) finish(true); });
+  }
   res.locals.diagnostics = trace;
   res.locals.logFailure = (error, status, category) => {
     const failedOperation = trace.failedOperation || operation;
@@ -71,6 +133,19 @@ function beginRequest(req, res, next) {
   next();
 }
 
+function sendRentalRead(res, value) {
+  const trace = res.locals.diagnostics;
+  if (res.destroyed) return;
+  if (trace.readOptions.signal.aborted) {
+    throw Object.assign(new Error('Rental response deadline exceeded.'), { status: 504 });
+  }
+  trace.stage('response.serialize');
+  const json = trace.measureSync('response.json', () => JSON.stringify(value));
+  trace.jsonBytes = Buffer.byteLength(json);
+  trace.stage('response.flush');
+  return res.type('json').send(json);
+}
+
 function respondError(res, error, fallback = 500) {
   const trace = res.locals.diagnostics;
   const operation = trace?.failedOperation || trace?.operation;
@@ -89,7 +164,7 @@ function respondError(res, error, fallback = 500) {
       : status === 499 ? 'The request was cancelled.'
         : error.code === 11000 ? 'This identifier is already in use.'
           : status >= 500 ? 'Unable to complete this operation.' : error.message;
-  return res.status(status).json({ success: false, message, requestId: res.get('X-Request-Id') });
+  if (!res.destroyed) return res.status(status).json({ success: false, message, requestId: res.get('X-Request-Id') });
 }
 
-module.exports = { beginRequest, respondError };
+module.exports = { beginRequest, respondError, sendRentalRead };

@@ -15,7 +15,7 @@ const LocalConfig = require('../models/LocalConfig');
 const AlertLog = require('../models/AlertLog');
 const ChinaShipment = require('../models/ChinaShipment');
 
-const { fail, numeric, cleanFields, modelFields, runMutation, transaction, lockLocalInventory, getAuditEvents } = require('../services/integrity');
+const { fail, numeric, cleanFields, modelFields, runMutation, transaction, readInventorySnapshot, lockLocalInventory, getAuditEvents } = require('../services/integrity');
 const { idQuery: toIdQuery, grossStock, activeSold, saleFields, globalMachineFields, checkSaleMovement } = require('../services/globalInventory');
 const { allocations, loadYard, loadYardSnapshot, validateAllocations, prepareRentals, auditAllocationChanges } = require('../services/localInventory');
 const { withSummary, receiveChinaShipmentStock } = require('../services/chinaInventory');
@@ -250,8 +250,8 @@ const store = {
 
   // ═══════════════ LOCAL MACHINES ═══════════════
   async getLocalMachines(trace) {
-    return transaction(async session => {
-      const { machines, customers } = await loadYardSnapshot(session, trace);
+    return readInventorySnapshot(async (session, options) => {
+      const { machines, customers } = await loadYardSnapshot(session, trace, options);
       trace?.stage('inventory.allocations');
       const { counts } = allocations(customers, machines, { indexMachines: true });
       return machines.map(machine => {
@@ -317,8 +317,31 @@ const store = {
     });
   },
 
-  async getLocalCustomers() {
-    return LocalCustomer.find().sort({ createdAt: 1 }).lean();
+  async getLocalCustomers(options) {
+    const query = LocalCustomer.find().sort({ createdAt: 1 }).lean();
+    return options ? query.setOptions(options) : query;
+  },
+
+  async getAlertCustomers(options) {
+    return LocalCustomer.aggregate([
+      { $sort: { createdAt: 1 } },
+      { $project: {
+        id: 1, code: 1, name: 1, isArchived: 1, baseOpeningBalance: 1, billingCycleDay: 1,
+        rentals: { $cond: [
+          { $isArray: '$rentals' },
+          { $map: { input: '$rentals', as: 'rental', in: { $cond: [
+            { $eq: [{ $type: '$$rental' }, 'object'] },
+            {
+              status: '$$rental.status', rentRate: '$$rental.rentRate', startDate: '$$rental.startDate',
+              returnDate: '$$rental.returnDate', returnDetails: { returnDate: '$$rental.returnDetails.returnDate' },
+              isProratedFirstMonth: '$$rental.isProratedFirstMonth'
+            },
+            '$$rental'
+          ] } } },
+          '$rentals'
+        ] }
+      } }
+    ]).option(options || {});
   },
 
   async addLocalCustomer(data, context) {
@@ -374,8 +397,10 @@ const store = {
     });
   },
 
-  async getLocalPayments() {
-    return await LocalPayment.find().sort({ createdAt: -1 }).lean();
+  async getLocalPayments(options, fields) {
+    const query = LocalPayment.find().sort({ createdAt: -1 }).lean();
+    if (fields) query.select(fields);
+    return options ? query.setOptions(options) : query;
   },
 
   async addLocalPayment(pay, context) {
@@ -438,8 +463,10 @@ const store = {
   },
 
   // ═══════════════ LOCAL CONFIG ═══════════════
-  async getLocalConfig(session) {
-    return (await LocalConfig.findOne().session(session || null).lean()) ?? LOCAL_CONFIG_DEFAULTS;
+  async getLocalConfig(session, options) {
+    const query = LocalConfig.findOne().session(session || null).lean();
+    if (options) query.setOptions(options);
+    return (await query) ?? LOCAL_CONFIG_DEFAULTS;
   },
 
   async updateLocalConfig(data, session) {

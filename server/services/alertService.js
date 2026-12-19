@@ -15,10 +15,8 @@ function getDaysInMonth(year, monthIndex) {
   return new Date(year, monthIndex + 1, 0).getDate();
 }
 
-function isMachineRentedInTargetMonth(rental, targetMonth) {
+function isMachineRentedInTargetMonth(rental, targetYM) {
   if (!rental) return false;
-  const { year: tYear, monthIndex: tMonthIndex } = parseMonthYear(targetMonth);
-  const targetYM = { year: tYear, month: tMonthIndex };
 
   if (rental.startDate) {
     const [sYear, sMonth] = rental.startDate.split("-").map(Number);
@@ -43,13 +41,12 @@ function isMachineRentedInTargetMonth(rental, targetMonth) {
   return rental.status === "Active";
 }
 
-function calculateMachineRentForMonth(rental, targetMonth) {
+function calculateMachineRentForMonth(rental, { year: tYear, monthIndex: tMonthIndex }) {
   if (!rental) return 0;
   const baseMonthly = Number(rental.rentRate || 0);
   if (!rental.startDate || !rental.isProratedFirstMonth) return baseMonthly;
 
   const [sYear, sMonth, sDay] = rental.startDate.split("-").map(Number);
-  const { year: tYear, monthIndex: tMonthIndex } = parseMonthYear(targetMonth);
 
   if (sYear === tYear && (sMonth - 1) === tMonthIndex) {
     const totalDays = getDaysInMonth(tYear, tMonthIndex);
@@ -59,46 +56,72 @@ function calculateMachineRentForMonth(rental, targetMonth) {
   return baseMonthly;
 }
 
-function getActiveRentForCustomerInMonth(c, targetMonth) {
-  if (!c || c.isArchived || !Array.isArray(c.rentals)) return 0;
-  return c.rentals.filter(r => isMachineRentedInTargetMonth(r, targetMonth))
-    .reduce((sum, r) => sum + calculateMachineRentForMonth(r, targetMonth), 0);
+function getActiveRentForCustomerInMonth(customer, month) {
+  if (!Array.isArray(customer.rentals)) return 0;
+  let sum = 0;
+  for (const rental of customer.rentals) {
+    if (isMachineRentedInTargetMonth(rental, month)) sum += calculateMachineRentForMonth(rental, month);
+  }
+  return sum;
 }
 
-function getCustomerPaidInMonth(cId, monthName, payments) {
-  return (payments || [])
-    .filter(p => p && p.customerId === cId && p.month === monthName)
-    .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+function createAlertCalculation(localConfig, payments) {
+  const targetMonth = localConfig.activeMonth || 'August 2026';
+  const allMonths = localConfig.allMonths || ['August 2026'];
+  const parse = name => {
+    const { year, monthIndex } = parseMonthYear(name);
+    return { year, monthIndex, month: monthIndex };
+  };
+  const priorMonths = [];
+  // Resolve duplicate month labels to their first occurrence, as in the original recursion.
+  let index = allMonths.indexOf(targetMonth);
+  while (index > 0) {
+    const name = allMonths[index - 1];
+    priorMonths.push({ name, date: parse(name) });
+    index = allMonths.indexOf(name);
+  }
+  priorMonths.reverse();
+  const trackedMonths = new Set([targetMonth, ...priorMonths.map(month => month.name)]);
+  const paidByCustomer = new Map();
+  for (const payment of payments || []) {
+    if (!payment || Number.isNaN(payment.customerId) || !trackedMonths.has(payment.month)) continue;
+    let months = paidByCustomer.get(payment.customerId);
+    if (!months) {
+      months = new Map();
+      paidByCustomer.set(payment.customerId, months);
+    }
+    months.set(payment.month, (months.get(payment.month) ?? 0) + Number(payment.amount || 0));
+  }
+  return { targetMonth, targetDate: parse(targetMonth), priorMonths, paidByCustomer };
 }
 
-function getCustomerOpeningArrears(c, targetMonth, allMonths, payments) {
-  if (!c) return 0;
-  const monthIndex = allMonths.indexOf(targetMonth);
-  if (monthIndex <= 0) return Number(c.baseOpeningBalance || 0);
-  const prevMonth = allMonths[monthIndex - 1];
-  const prevArrears = getCustomerOpeningArrears(c, prevMonth, allMonths, payments);
-  const prevRent = getActiveRentForCustomerInMonth(c, prevMonth);
-  const prevPaid = getCustomerPaidInMonth(c.id, prevMonth, payments);
-  return prevArrears + prevRent - prevPaid;
+function getCustomerOpeningArrears(customer, priorMonths, paid) {
+  let arrears = Number(customer.baseOpeningBalance || 0);
+  for (const { name, date } of priorMonths) {
+    arrears = arrears + getActiveRentForCustomerInMonth(customer, date) - (paid?.get(name) ?? 0);
+  }
+  return arrears;
 }
 
-// Calculate the next due date and alert tier
 function computeCustomerAlertDetails(customer, localConfig, payments) {
+  return calculateAlertDetails(customer, localConfig, () => createAlertCalculation(localConfig, payments));
+}
+
+function calculateAlertDetails(customer, localConfig, getCalculation, trace) {
   if (customer.isArchived) return null;
+  const activeRentals = (customer.rentals || []).filter(rental => rental.status === 'Active');
+  if (!activeRentals.length) return null;
 
-  const activeRentals = (customer.rentals || []).filter(r => r.status === "Active");
-  if (activeRentals.length === 0) return null;
-
-  const targetMonth = localConfig.activeMonth || "August 2026";
-  const allMonths = localConfig.allMonths || ["August 2026"];
-
-  const activeRent = getActiveRentForCustomerInMonth(customer, targetMonth);
-  const arrears = getCustomerOpeningArrears(customer, targetMonth, allMonths, payments);
-  const paid = getCustomerPaidInMonth(customer.id, targetMonth, payments);
+  const { targetMonth, targetDate, priorMonths, paidByCustomer } = getCalculation();
+  const customerPayments = paidByCustomer.get(customer.id);
+  const activeRent = getActiveRentForCustomerInMonth(customer, targetDate);
+  const calculateArrears = () => getCustomerOpeningArrears(customer, priorMonths, customerPayments);
+  const arrears = trace ? trace.measureSync('alerts.arrears', calculateArrears) : calculateArrears();
+  const paid = customerPayments?.get(targetMonth) ?? 0;
   const currentTotalDue = arrears + activeRent - paid;
 
   // Determine scheduled due date: default is 5th of current target month (or customer.billingCycleDay)
-  const { year, monthIndex } = parseMonthYear(targetMonth);
+  const { year, monthIndex } = targetDate;
   const dueDay = customer.billingCycleDay || (localConfig.alertSettings && localConfig.alertSettings.dueDayOfMonth) || 5;
   const scheduledDueDate = new Date(year, monthIndex, dueDay);
 
@@ -131,7 +154,7 @@ function computeCustomerAlertDetails(customer, localConfig, payments) {
 
   const formattedDueDate = `${scheduledDueDate.getFullYear()}-${String(scheduledDueDate.getMonth() + 1).padStart(2, '0')}-${String(dueDay).padStart(2, '0')}`;
 
-  return {
+  const result = () => ({
     customer,
     customerId: customer.id,
     customerName: customer.name,
@@ -148,23 +171,44 @@ function computeCustomerAlertDetails(customer, localConfig, payments) {
     alertType, // '7_DAYS' | '3_DAYS' | 'DUE_TODAY' | 'OVERDUE' | null
     urgency,
     isAlertActive: !!alertType
-  };
+  });
+  return trace ? trace.measureSync('alerts.result', result) : result();
 }
 
-async function getLocalRentalLedger() {
+async function readLedger({ trace, options, summary = false } = {}) {
+  const read = (stage, query) => trace ? trace.measure(stage, query) : query();
   const [customers, payments, localConfig] = await Promise.all([
-    store.getLocalCustomers(),
-    store.getLocalPayments(),
-    store.getLocalConfig()
+    read('customers.query', () => summary ? store.getAlertCustomers(options) : store.getLocalCustomers(options)),
+    read('payments.query', () => store.getLocalPayments(options, summary ? 'customerId month amount' : undefined)),
+    read('config.query', () => store.getLocalConfig(undefined, options))
   ]);
-  return { customers, payments, alerts: buildAlertsOverview(customers, payments, localConfig) };
+  options?.signal?.throwIfAborted();
+  if (trace) Object.assign(trace.counts, {
+    customers: customers.length,
+    rentals: customers.reduce((count, customer) => count + (Array.isArray(customer.rentals) ? customer.rentals.length : 0), 0),
+    payments: payments.length
+  });
+  return { customers, payments, localConfig };
 }
 
-async function getAlertsOverview() {
-  return (await getLocalRentalLedger()).alerts;
+async function getLocalRentalLedger(settings = {}) {
+  const { customers, payments, localConfig } = await readLedger(settings);
+  return { customers, payments, alerts: buildAlertsOverview(customers, payments, localConfig, settings) };
 }
 
-function buildAlertsOverview(customers, payments, localConfig) {
+async function getAlertsOverview(settings = {}) {
+  const { customers, payments, localConfig } = await readLedger(settings);
+  return buildAlertsOverview(customers, payments, localConfig, { ...settings, compact: settings.summary, activeOnly: settings.summary });
+}
+
+function buildAlertsOverview(customers, payments, localConfig, settings = {}) {
+  const run = () => calculateAlertsOverview(customers, payments, localConfig, settings);
+  return settings.trace ? settings.trace.measureSync('alerts.overview', run) : run();
+}
+
+function calculateAlertsOverview(customers, payments, localConfig, { compact, trace, activeOnly } = {}) {
+  let calculation;
+  const getCalculation = () => calculation ??= createAlertCalculation(localConfig, payments);
   const allAlertStatuses = [];
   const activeAlerts = [];
 
@@ -172,15 +216,19 @@ function buildAlertsOverview(customers, payments, localConfig) {
   let count3Days = 0;
   let countDueToday = 0;
   let countOverdue = 0;
+  let trackedCount = 0;
 
   for (const c of customers) {
-    const details = computeCustomerAlertDetails(c, localConfig, payments);
+    const details = calculateAlertDetails(c, localConfig, getCalculation, trace);
     if (!details) continue;
+    trackedCount++;
+    if (activeOnly && !details.isAlertActive) continue;
 
-    allAlertStatuses.push(details);
+    const row = compact ? compactAlert(details) : details;
+    if (!activeOnly) allAlertStatuses.push(row);
 
     if (details.isAlertActive) {
-      activeAlerts.push(details);
+      activeAlerts.push(row);
       if (details.alertType === '7_DAYS') count7Days++;
       if (details.alertType === '3_DAYS') count3Days++;
       if (details.alertType === 'DUE_TODAY') countDueToday++;
@@ -190,7 +238,12 @@ function buildAlertsOverview(customers, payments, localConfig) {
 
   // Sort active alerts by urgency: OVERDUE, DUE_TODAY, 3_DAYS, 7_DAYS
   const urgencyWeight = { 'OVERDUE': 4, 'DUE_TODAY': 3, '3_DAYS': 2, '7_DAYS': 1 };
-  activeAlerts.sort((a, b) => (urgencyWeight[b.alertType] || 0) - (urgencyWeight[a.alertType] || 0));
+  const sort = () => activeAlerts.sort((a, b) => (urgencyWeight[b.alertType] || 0) - (urgencyWeight[a.alertType] || 0));
+  if (trace) {
+    trace.measureSync('alerts.order', sort);
+    trace.counts.trackedAlerts = trackedCount;
+    trace.counts.activeAlerts = activeAlerts.length;
+  } else sort();
 
   return {
     counts: {
@@ -201,9 +254,13 @@ function buildAlertsOverview(customers, payments, localConfig) {
       overdue: countOverdue
     },
     activeAlerts,
-    allTracked: allAlertStatuses,
+    ...(!activeOnly && { allTracked: allAlertStatuses }),
     activeMonth: localConfig.activeMonth
   };
+}
+
+function compactAlert({ customer, activeRentals, customerPhone, customerEmail, ...summary }) {
+  return { ...summary, customer: { code: customer.code } };
 }
 
 async function triggerAlertEmailForCustomer(customerId) {
@@ -221,6 +278,7 @@ async function triggerAlertEmailForCustomer(customerId) {
 
   const alertTypeToUse = alertDetails.alertType || (alertDetails.daysDiff < 0 ? 'OVERDUE' : 'UPCOMING');
 
+  const targetMonth = parseMonthYear(localConfig.activeMonth || "August 2026");
   const res = await sendRentalDueAlertEmail({
     customer,
     alertType: alertTypeToUse,
@@ -229,7 +287,7 @@ async function triggerAlertEmailForCustomer(customerId) {
     amountDue: alertDetails.totalBalanceDue,
     activeRentals: (alertDetails.activeRentals || []).map(r => ({
       ...(r.toObject ? r.toObject() : r),
-      effectiveRent: calculateMachineRentForMonth(r, localConfig.activeMonth || "August 2026")
+      effectiveRent: calculateMachineRentForMonth(r, targetMonth)
     })),
     bankInfo: localConfig.bank
   });
@@ -272,6 +330,7 @@ async function triggerBatchAlerts() {
 module.exports = {
   getLocalRentalLedger,
   getAlertsOverview,
+  buildAlertsOverview,
   triggerAlertEmailForCustomer,
   triggerBatchAlerts,
   computeCustomerAlertDetails

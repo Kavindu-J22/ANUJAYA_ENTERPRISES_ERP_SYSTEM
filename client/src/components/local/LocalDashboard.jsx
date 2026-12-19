@@ -22,6 +22,7 @@ import { formatLKR } from '../../utils/formatters';
 export function LocalDashboard({
   metrics = {},
   alertsData,
+  readOnly,
   onSendAlert,
   onSendBatchAlerts,
   onOpenAlertLogs,
@@ -56,7 +57,7 @@ export function LocalDashboard({
     }
   };
 
-  const alertCounts = alertsData?.counts || { total: 0, sevenDays: 0, threeDays: 0, dueToday: 0, overdue: 0 };
+  const alertCounts = alertsData?.counts;
   const activeAlerts = alertsData?.activeAlerts || [];
 
   return (
@@ -81,6 +82,7 @@ export function LocalDashboard({
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               onClick={onOpenNewPaymentModal}
+              disabled={readOnly}
               className="bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-lg transition flex items-center gap-2"
             >
               <CreditCard className="w-3.5 h-3.5" />
@@ -99,7 +101,7 @@ export function LocalDashboard({
               <div>
                 <h3 className="font-display font-extrabold text-base text-white flex items-center gap-2">
                   <span>Automated Rental Due Dates & Email Alert Engine</span>
-                  {alertCounts.total > 0 && (
+                  {alertCounts?.total > 0 && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-black bg-rose-600 text-white animate-pulse">
                       {alertCounts.total} ATTENTION REQUIRED
                     </span>
@@ -114,7 +116,7 @@ export function LocalDashboard({
             <div className="flex items-center gap-2">
               <button
                 onClick={handleSendBatch}
-                disabled={batchSending || alertCounts.total === 0}
+                disabled={readOnly || batchSending || !alertCounts?.total}
                 className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-rose-600 to-amber-600 hover:from-rose-500 hover:to-amber-500 text-white text-xs font-bold transition flex items-center gap-2 shadow-lg disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Mail className="w-3.5 h-3.5" />
@@ -122,6 +124,7 @@ export function LocalDashboard({
               </button>
               <button
                 onClick={onOpenAlertLogs}
+                disabled={!onOpenAlertLogs}
                 className="p-2 rounded-xl bg-carbon-850 hover:bg-carbon-800 border border-carbon-700 text-slate-300 hover:text-white transition"
                 title="View Sent Alert History"
               >
@@ -131,7 +134,8 @@ export function LocalDashboard({
           </div>
 
           {/* 4 Alert Badges */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
+          {!alertCounts && <p role="status" className="text-sm text-slate-300">Rental alerts are awaiting verified data.</p>}
+          {alertCounts && <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
             {/* 7 Days Remaining */}
             <div className="p-3.5 rounded-2xl bg-amber-950/40 border border-amber-600/40 flex items-center justify-between">
               <div>
@@ -167,7 +171,7 @@ export function LocalDashboard({
               </div>
               <AlertCircle className="w-5 h-5 text-pink-400 animate-pulse" />
             </div>
-          </div>
+          </div>}
 
           {/* Active Alerts List Drawer - All Alerts Scrollable */}
           {activeAlerts.length > 0 && (
@@ -209,7 +213,7 @@ export function LocalDashboard({
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         onClick={() => handleSendSingleAlert(alert.customerId)}
-                        disabled={sendingAlertId === alert.customerId}
+                        disabled={readOnly || sendingAlertId === alert.customerId}
                         className="px-3 py-1.5 rounded-xl bg-carbon-800 hover:bg-sky-600 text-slate-200 hover:text-white transition font-mono font-bold flex items-center gap-1.5 text-[11px]"
                       >
                         <Send className="w-3 h-3 text-sky-400" />
