@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const store = require('../data/store');
-const { getDbStatus, isMongoConnected, isDatabaseError, databaseUnavailable } = require('../config/db');
+const { getDbStatus, isMongoConnected, databaseUnavailable } = require('../config/db');
+const { beginRequest, respondError } = require('../services/requestDiagnostics');
 const { randomUUID } = require('node:crypto');
 const { fail, numeric, modelFields, cleanFields, runMutation, transaction, lockChinaCosts } = require('../services/integrity');
 const chinaExpenses = require('../services/chinaOperationalExpenses');
@@ -18,19 +19,7 @@ function updateBody(req) {
   return body;
 }
 
-function respondError(res, err, fallback = 500) {
-  if (isDatabaseError(err)) {
-    return res.status(503).json({ success: false, message: databaseUnavailable().message });
-  }
-  const status = err.status || (err.code === 11000 ? 409 :
-    ['ValidationError', 'CastError', 'StrictModeError'].includes(err.name) ? 400 : fallback);
-  const message = status >= 500 || err.code === 11000
-    ? status === 409 ? 'This identifier is already in use.' : 'Unable to complete this operation.'
-    : err.message;
-  if (status === 400 || status === 409) console.warn(`[Integrity] Request rejected (HTTP ${status}).`);
-  return res.status(status).json({ success: false, message });
-}
-
+router.use(beginRequest);
 router.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
   if (['/system/status', '/system/health', '/system/readiness', '/auth/logout'].includes(req.path) || isMongoConnected()) return next();
@@ -401,7 +390,7 @@ router.put('/global/config', requireAuth, async (req, res) => {
 // ================= LOCAL PATH: MACHINERY MASTER (LOCAL YARD WAREHOUSE) =================
 router.get('/local/machines', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const machines = await store.getLocalMachines();
+    const machines = await store.getLocalMachines(res.locals.diagnostics);
     res.json(machines);
   } catch (err) {
     respondError(res, err, 500);

@@ -52,18 +52,36 @@ function modelFields(model, data, excluded = []) {
   return clean;
 }
 
-async function transaction(work) {
+async function transaction(work, trace) {
+  trace?.stage('transaction.availability');
   if (!isMongoConnected()) throw databaseUnavailable();
+  trace?.stage('session.start');
   const session = await mongoose.startSession();
   try {
-    return await session.withTransaction(() => work(session), {
+    trace?.stage('transaction.start');
+    const execute = trace ? async () => {
+      const result = await work(session);
+      trace.stage('transaction.complete');
+      return result;
+    } : () => work(session);
+    return await session.withTransaction(execute, {
       readConcern: { level: 'snapshot' },
       writeConcern: { w: 'majority' },
       readPreference: 'primary',
       timeoutMS: 15000
     });
+  } catch (error) {
+    if (trace) trace.failedOperation = trace.operation;
+    throw error;
   } finally {
-    await session.endSession();
+    trace?.stage('session.end');
+    try {
+      await session.endSession();
+    } catch (error) {
+      if (!trace?.failedOperation) throw error;
+      trace.cleanupError = error;
+    }
+    trace?.stage('response');
   }
 }
 

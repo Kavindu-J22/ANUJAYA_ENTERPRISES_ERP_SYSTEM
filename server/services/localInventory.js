@@ -4,6 +4,10 @@ const { fail, modelFields } = require('./integrity');
 
 const normalize = value => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 
+class LocalInventoryRecordError extends Error {
+  name = 'LocalInventoryRecordError';
+}
+
 function resolveYardMachine(rental, machines) {
   if (rental.isPartnerMachine || rental.partnerId || rental.inventorySource === 'EXTERNAL') return null;
   if (rental.yardMachineId) return machines.find(machine => machine.id === rental.yardMachineId) ?? null;
@@ -20,7 +24,12 @@ function allocations(customers, machines) {
   const counts = new Map();
   const serials = new Map();
   for (const customer of customers) {
-    for (const rental of customer.rentals || []) {
+    const rentals = customer.rentals || [];
+    if (typeof rentals[Symbol.iterator] !== 'function') {
+      throw new LocalInventoryRecordError('Invalid stored rental list.');
+    }
+    for (const rental of rentals) {
+      if (rental == null) throw new LocalInventoryRecordError('Invalid stored rental.');
       if (rental.status !== 'Active') continue;
       const machine = resolveYardMachine(rental, machines);
       if (machine) counts.set(machine.id, (counts.get(machine.id) || 0) + 1);
@@ -34,8 +43,10 @@ function allocations(customers, machines) {
   return { counts, serials };
 }
 
-async function loadYard(session) {
+async function loadYard(session, trace) {
+  trace?.stage('LocalMachine.find');
   const machines = await LocalMachine.find().sort({ id: 1 }).session(session || null).lean();
+  trace?.stage('LocalCustomer.find');
   const customers = await LocalCustomer.find().select('id rentals').session(session || null).lean();
   return { machines, customers };
 }

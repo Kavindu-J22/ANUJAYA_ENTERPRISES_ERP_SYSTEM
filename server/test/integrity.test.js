@@ -46,7 +46,8 @@ async function startReplicaSet() {
   const port = await getPort();
   const host = `127.0.0.1:${port}`;
   proc = spawn(path.resolve(executable), ['--replSet', 'erpTest', '--bind_ip', '127.0.0.1',
-    '--port', String(port), '--dbpath', directory, '--logpath', path.join(directory, 'mongod.log')], {
+    '--port', String(port), '--dbpath', directory, '--logpath', path.join(directory, 'mongod.log'),
+    '--setParameter', 'enableTestCommands=1'], {
     windowsHide: true, stdio: 'ignore'
   });
   let spawnError;
@@ -84,7 +85,7 @@ async function api(method, route, body, { token = adminToken, key = randomUUID()
     },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  return { status: response.status, body: await response.json() };
+  return { status: response.status, requestId: response.headers.get('X-Request-Id'), body: await response.json() };
 }
 
 async function expectApi(status, method, route, body, options) {
@@ -222,7 +223,164 @@ test('an unavailable database exposes health, fails readiness and rejects busine
   }
 });
 
+test('authoritative refreshes share a flight, wait for sibling reads, and retry only temporary failures', async () => {
+  const { createSnapshotRefresh, readSnapshot, withSnapshotRetry } =
+    await import('../../client/src/services/snapshotRefresh.js');
+  const refresh = createSnapshotRefresh();
+  const calls = [];
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const run = async () => { calls.push('initial'); await held; };
+  const reconnect = async () => { calls.push('reconnect'); };
+  const active = refresh(run, 1);
+  assert.equal(refresh(run, 1), active);
+  assert.equal(refresh(reconnect, 2, true), active);
+  assert.equal(refresh(reconnect, 2, true), active);
+  await Promise.resolve();
+  assert.deepEqual(calls, ['initial']);
+  release();
+  await active;
+  assert.deepEqual(calls, ['initial', 'reconnect']);
+
+  let finishSibling;
+  const sibling = new Promise(resolve => { finishSibling = resolve; });
+  let attempts = 0;
+  const failures = [];
+  const verified = { success: true, data: ['fixture'] };
+  const snapshot = withSnapshotRetry(() => {
+    attempts++;
+    return readSnapshot([
+      ['/local/machines', async () => attempts === 1 ? { success: false, status: 503 } : verified],
+      ['/local/customers', () => sibling]
+    ], error => failures.push(error.message));
+  }, () => true, () => {}, 0);
+  await delay(5);
+  assert.deepEqual(failures, ['/local/machines: HTTP 503']);
+  assert.equal(attempts, 1);
+  finishSibling(verified);
+  assert.deepEqual(await snapshot, [verified, verified]);
+  assert.equal(attempts, 2);
+
+  let permanentAttempts = 0;
+  await withSnapshotRetry(() => {
+    permanentAttempts++;
+    return readSnapshot([['/auth/session', async () => ({ success: false, status: 403 })]], () => {});
+  }, () => true, () => {}, 0);
+  assert.equal(permanentAttempts, 1);
+});
+
 describe('disposable MongoDB replica set', { skip: !executable }, () => {
+  test('Local Machines reads legacy rentals and stock from one snapshot, including a large rental history', async t => {
+    const Machine = mongoose.model('LocalMachine');
+    const Customer = mongoose.model('LocalCustomer');
+    const id = 'Y-SNAPSHOT';
+    const customerId = 'C-SNAPSHOT';
+    const active = { status: 'Active', yardMachineId: id, serialNumber: 'yard batch' };
+    const rentals = [
+      ...Array.from({ length: 8000 }, (_, index) => ({ ...active, machineId: 'R-' + index })),
+      { status: 'Active', machineCode: '  SNAPSHOT   01 ' },
+      { status: 'Active', model: 'test legacy model' },
+      { ...active, status: 'Returned' },
+      { ...active, inventorySource: 'EXTERNAL' },
+      { ...active, isPartnerMachine: true, partnerId: 'FIXTURE-PARTNER' },
+      { ...active, yardMachineId: 'REMOVED-YARD-ID', machineCode: 'snapshot 01' }
+    ];
+    await Machine.collection.insertOne({
+      id, machineCode: 'snapshot 01', brand: 'Test', model: 'Legacy Model', totalYardStock: 8100
+    });
+    await Customer.collection.insertOne({ id: customerId, code: customerId, name: 'Fixture', rentals });
+    try {
+      for (const [name, query] of [
+        ['machines', Machine.find().sort({ id: 1 }).lean()],
+        ['customers', Customer.find().select('id rentals').lean()]
+      ]) {
+        const plan = await query.explain('executionStats');
+        t.diagnostic(`${name}: ${JSON.stringify({
+          plan: plan.queryPlanner.winningPlan,
+          docsExamined: plan.executionStats.totalDocsExamined,
+          keysExamined: plan.executionStats.totalKeysExamined,
+          executionMs: plan.executionStats.executionTimeMillis
+        })}`);
+      }
+      const started = performance.now();
+      const marks = [];
+      const trace = { stage(operation) { this.operation = operation; marks.push([operation, performance.now()]); } };
+      const results = await require('../data/store').getLocalMachines(trace);
+      assert.equal(results.find(machine => machine.id === id).availableInYard, 98);
+      t.diagnostic(`Snapshot stages (ms): ${JSON.stringify(marks.slice(0, -1).map(([stage, time], i) =>
+        [stage, Math.round(marks[i + 1][1] - time)]))}; total ${Math.round(performance.now() - started)}ms`);
+
+      const { token } = await expectApi(200, 'POST', '/auth/login', {
+        role: 'ADMIN', path: 'local', password: process.env.ADMIN_INITIAL_PASSWORD
+      });
+      for (let read = 0; read < 3; read++) {
+        const machines = await expectApi(200, 'GET', '/local/machines', undefined, { token });
+        const machine = machines.find(item => item.id === id);
+        assert.equal(machine.machineCode, 'snapshot 01');
+        assert.equal(machine.onRentCount, 8002);
+        assert.equal(machine.availableInYard, 98);
+        assert.equal(machine.totalYardStock, 8100);
+      }
+      await expectApi(200, 'POST', '/auth/logout', undefined, { token });
+      assert.equal((await Machine.collection.findOne({ id })).totalYardStock, 8100);
+      assert.deepEqual((await Customer.collection.findOne({ id: customerId })).rentals, rentals);
+    } finally {
+      await Customer.collection.deleteOne({ id: customerId });
+      await Machine.collection.deleteOne({ id });
+    }
+  });
+
+  test('Local Machines identifies query and transaction errors, cleans up sessions, and recovers',
+    { timeout: 35000 }, async t => {
+    const admin = mongoose.connection.db.admin();
+    const failCommand = data => admin.command({ configureFailPoint: 'failCommand', mode: { times: 1 }, data });
+    const slowCustomerQuery = {
+      failCommands: ['find'], namespace: `${testDatabase}.localcustomers`,
+      blockConnection: true, blockTimeMS: 250
+    };
+    const startSession = mongoose.startSession.bind(mongoose);
+    let closed = 0;
+    t.mock.method(mongoose, 'startSession', async () => {
+      const session = await startSession();
+      const close = session.endSession.bind(session);
+      session.endSession = async () => { closed++; return close(); };
+      return session;
+    });
+    const capture = console.warn.bind(console);
+    const failures = [];
+    t.mock.method(console, 'warn', (message, ...rest) => {
+      if (typeof message === 'string' && message.includes('"event":"api.request_failed"')) failures.push(JSON.parse(message));
+      capture(message, ...rest);
+    });
+    try {
+      await failCommand(slowCustomerQuery);
+      const started = performance.now();
+      await expectApi(200, 'GET', '/local/machines');
+      assert.ok(performance.now() - started >= 200);
+
+      await failCommand({ ...slowCustomerQuery, errorCode: 50 });
+      const queryFailure = await api('GET', '/local/machines');
+      assert.equal(queryFailure.status, 504);
+      assert.equal(queryFailure.requestId, queryFailure.body.requestId);
+      assert.equal(failures.at(-1).requestId, queryFailure.requestId);
+      assert.equal(failures.at(-1).operation, 'LocalCustomer.find');
+      assert.equal(failures.at(-1).category, 'DATABASE_QUERY_TIMEOUT');
+      assert.equal(failures.at(-1).mongoCode ?? failures.at(-1).causeCode, 50);
+      assert.ok(failures.at(-1).timingsMs['LocalCustomer.find'] >= 200);
+
+      await failCommand({ failCommands: ['commitTransaction'], blockConnection: true, blockTimeMS: 16000 });
+      const transactionFailure = await api('GET', '/local/machines');
+      assert.equal(transactionFailure.status, 504);
+      assert.equal(failures.at(-1).operation, 'transaction.complete');
+      assert.equal(failures.at(-1).category, 'DATABASE_TRANSACTION_TIMEOUT');
+      assert.ok(failures.at(-1).durationMs >= 14000);
+      await expectApi(200, 'GET', '/local/machines');
+      assert.equal(closed, 4);
+    } finally {
+      await admin.command({ configureFailPoint: 'failCommand', mode: 'off' });
+    }
+  });
+
   test('read-only endpoints, reconnect and a fresh HTTP listener preserve records and never seed inventory', async () => {
     assert.deepEqual(await expectApi(200, 'GET', '/global/machines'), []);
     assert.deepEqual(await expectApi(200, 'GET', '/global/clients'), []);
@@ -1372,6 +1530,21 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await browser.waitFor("document.querySelector('main')?.innerText.includes('Consortium Executive')");
         await browser.click('Fleet Warehouse');
         await browser.waitFor(`${value('M-STABLE')} === '46'`);
+        await browser.evaluate(`(() => {
+          const original = window.fetch.bind(window);
+          let failOnce = true;
+          window.fetch = (url, options) => {
+            if (failOnce && String(url).endsWith('/local/machines')) {
+              failOnce = false;
+              return Promise.resolve(new Response('{"success":false}', { status: 503 }));
+            }
+            return original(url, options);
+          };
+          window.dispatchEvent(new Event('online'));
+        })()`);
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('/local/machines: HTTP 503')");
+        assert.equal(await browser.evaluate(value('M-STABLE')), '46');
+        await browser.waitFor(`!(${readOnlySource})`);
         await mongoose.disconnect();
         try {
           await browser.evaluate("window.dispatchEvent(new Event('online'))");
@@ -1402,8 +1575,10 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await browser.waitFor("typeof window.releaseOlderInventory === 'function'");
         await createSale('M-BROWSER-RACE', 3);
         await browser.evaluate("window.dispatchEvent(new Event('online'))");
-        await browser.waitFor(`${value('M-BROWSER-RACE')} === '43'`);
+        await delay(300);
+        assert.equal(await browser.evaluate(value('M-BROWSER-RACE')), '46');
         await browser.evaluate("window.releaseOlderInventory()");
+        await browser.waitFor(`${value('M-BROWSER-RACE')} === '43'`);
         await delay(300);
         assert.equal(await browser.evaluate(value('M-BROWSER-RACE')), '43');
         assert.equal((await globalStock('M-STABLE')).grossStock, 46);

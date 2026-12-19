@@ -16,13 +16,35 @@ function databaseUnavailable() {
   return Object.assign(new Error(unavailableMessage), { status: 503 });
 }
 
-function isDatabaseError(error) {
-  return !isMongoConnected() || error.status === 503 ||
-    ['MongoNetworkError', 'MongoNetworkTimeoutError', 'MongoServerSelectionError',
-      'MongooseServerSelectionError', 'MongoNotConnectedError', 'MongoTopologyClosedError',
-      'MongoWriteConcernError', 'MongoOperationTimeoutError', 'MongoPoolClearedError', 'MongoExpiredSessionError'].includes(error.name) ||
-    [20, 64, 91, 10107, 11600, 11602, 13435].includes(error.code) ||
-    error.hasErrorLabel?.('UnknownTransactionCommitResult');
+function classifyDatabaseError(error, operation) {
+  const { name, code } = error;
+  const failure = (status, category) => ({ status, category });
+  if (name === 'AbortError') return failure(499, 'REQUEST_CANCELLED');
+  if (['MongoServerSelectionError', 'MongooseServerSelectionError', 'MongoStalePrimaryError'].includes(name)) {
+    return failure(503, 'DATABASE_SERVER_SELECTION');
+  }
+  const causeName = error.cause?.name;
+  const poolErrors = ['WaitQueueTimeoutError', 'MongoWaitQueueTimeoutError', 'MongoPoolClearedError', 'PoolClearedError', 'PoolClosedError'];
+  if (poolErrors.includes(name) || poolErrors.includes(causeName)) return failure(503, 'DATABASE_POOL_UNAVAILABLE');
+  if (code === 50 || error.cause?.code === 50) {
+    return failure(504, operation === 'transaction.complete' ? 'DATABASE_TRANSACTION_TIMEOUT' : 'DATABASE_QUERY_TIMEOUT');
+  }
+  if (code === 290 || name === 'MongoOperationTimeoutError') {
+    const transactionTimeout = code === 290 || /^(session\.|transaction\.)/.test(operation || '') ||
+      error.message === 'Timed out during withTransaction';
+    return failure(504, transactionTimeout ? 'DATABASE_TRANSACTION_TIMEOUT' : 'DATABASE_OPERATION_TIMEOUT');
+  }
+  if (error.hasErrorLabel?.('UnknownTransactionCommitResult') || name === 'MongoWriteConcernError' || code === 64) {
+    return failure(503, 'DATABASE_WRITE_RESULT_UNCERTAIN');
+  }
+  if (error.hasErrorLabel?.('TransientTransactionError')) return failure(503, 'DATABASE_TRANSACTION_RETRYABLE');
+  if (error.status === 503 || ['MongoNetworkError', 'MongoNetworkTimeoutError', 'MongoNotConnectedError',
+    'MongoTopologyClosedError', 'MongoServerClosedError'].includes(name) ||
+    [91, 10107, 11600, 11602, 13435].includes(code) ||
+    (name === 'MongooseError' && !isMongoConnected() && error.message?.includes('bufferCommands = false'))) {
+    return failure(503, 'DATABASE_UNAVAILABLE');
+  }
+  return null;
 }
 
 async function connectDB({ retry = false } = {}) {
@@ -68,4 +90,4 @@ async function getDbStatus() {
   return { connected, database: 'MongoDB' };
 }
 
-module.exports = { connectDB, getDbStatus, isMongoConnected, databaseUnavailable, isDatabaseError };
+module.exports = { connectDB, getDbStatus, isMongoConnected, databaseUnavailable, classifyDatabaseError };

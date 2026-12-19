@@ -249,15 +249,16 @@ const store = {
   },
 
   // ═══════════════ LOCAL MACHINES ═══════════════
-  async getLocalMachines() {
+  async getLocalMachines(trace) {
     return transaction(async session => {
-      const { machines, customers } = await loadYard(session);
+      const { machines, customers } = await loadYard(session, trace);
+      trace?.stage('inventory.allocations');
       const { counts } = allocations(customers, machines);
       return machines.map(machine => {
         const onRentCount = counts.get(machine.id) || 0;
         return { ...machine, onRentCount, availableInYard: Math.max(0, (machine.totalYardStock ?? 0) - onRentCount) };
       });
-    });
+    }, trace);
   },
 
   async addLocalMachine(data, context) {
