@@ -253,7 +253,7 @@ const store = {
     return transaction(async session => {
       const { machines, customers } = await loadYard(session, trace);
       trace?.stage('inventory.allocations');
-      const { counts } = allocations(customers, machines);
+      const { counts } = allocations(customers, machines, { indexMachines: true });
       return machines.map(machine => {
         const onRentCount = counts.get(machine.id) || 0;
         return { ...machine, onRentCount, availableInYard: Math.max(0, (machine.totalYardStock ?? 0) - onRentCount) };
