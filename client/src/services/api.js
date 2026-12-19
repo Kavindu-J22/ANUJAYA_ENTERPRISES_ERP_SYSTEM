@@ -98,7 +98,7 @@ export function setUnauthorizedHandler(handler) {
 // Normalises ALL backend responses into { success: bool, data: any, status?: number }
 // so App.jsx can safely do `if (res.success) setState(res.data)`.
 async function req(url, options = {}) {
-  const { optionalRead, ...fetchOptions } = options;
+  const { optionalRead, timeoutMs = 20000, ...fetchOptions } = options;
   const cashier = /\/spare-parts\/(?:yard|auth)\//.test(url);
   const getToken = cashier ? getSpareToken : getAuthToken;
   const locked = () => cashier ? spareReadOnly : readOnly;
@@ -114,6 +114,7 @@ async function req(url, options = {}) {
   if (mutation && locked()) return unavailable();
 
   const headers = { ...(options.headers || {}) };
+  headers['X-ERP-Client'] = __ERP_BUILD_REVISION__ || 'independent-customer-read';
   if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
   const fingerprint = mutation && !url.endsWith('/change-password') ? JSON.stringify([token, method, url, options.body]) : null;
   const persistedKey = fingerprint ? await storageKey(fingerprint) : null;
@@ -135,7 +136,7 @@ async function req(url, options = {}) {
     let phase = 'headers';
     let requestId;
     try {
-      const signal = AbortSignal.timeout(20000);
+      const signal = AbortSignal.timeout(timeoutMs);
       const response = await fetch(url, { ...fetchOptions, headers, cache: 'no-store', signal });
       const headerId = response.headers.get('X-Request-Id');
       if (headerId && /^[a-f0-9-]{36}$/i.test(headerId)) requestId = headerId;
@@ -344,7 +345,7 @@ export const api = {
 
   // Local: Customers
   async getLocalRentalLedger() { return ensureObject(await req(`${API_BASE}/local/rental-ledger`)); },
-  async getLocalCustomers() { return ensureArray(await req(`${API_BASE}/local/customers`)); },
+  async getLocalCustomers() { return ensureArray(await req(`${API_BASE}/local/customers`, { timeoutMs: 50000 })); },
   async addLocalCustomer(data) { return req(`${API_BASE}/local/customers`, { method: 'POST', headers: J, body: JSON.stringify(data) }); },
   async updateLocalCustomer(id, data) { return req(`${API_BASE}/local/customers/${id}`, { method: 'PUT', headers: J, body: JSON.stringify(data) }); },
   async deleteLocalCustomer(id) { return req(`${API_BASE}/local/customers/${id}`, { method: 'DELETE' }); },

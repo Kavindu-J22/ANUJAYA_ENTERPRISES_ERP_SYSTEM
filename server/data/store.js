@@ -317,9 +317,36 @@ const store = {
     });
   },
 
-  async getLocalCustomers(options) {
-    const query = LocalCustomer.find().sort({ createdAt: 1 }).lean();
-    return options ? query.setOptions(options) : query;
+  async getLocalCustomers(options, trace) {
+    const session = await LocalCustomer.startSession({ snapshot: true });
+    let cursor;
+    try {
+      cursor = LocalCustomer.collection.find({}, {
+        maxTimeMS: 40000, signal: options?.signal || AbortSignal.timeout(45000),
+        ...options, sort: { createdAt: 1, _id: 1 },
+        readPreference: 'primary', session, batchSize: 1000
+      });
+      const first = trace
+        ? await trace.measure('customers.firstDocument', () => cursor.next())
+        : await cursor.next();
+      if (first === null) return [];
+      const remaining = trace
+        ? await trace.measure('customers.remainingDocuments', () => cursor.toArray())
+        : await cursor.toArray();
+      const customers = [first, ...remaining];
+      if (trace) {
+        trace.counts.customers = customers.length;
+        trace.counts.rentals = customers.reduce((count, customer) =>
+          count + (Array.isArray(customer.rentals) ? customer.rentals.length : 0), 0);
+      }
+      return customers;
+    } finally {
+      try {
+        await cursor?.close();
+      } finally {
+        await session.endSession();
+      }
+    }
   },
 
   async getAlertCustomers(options) {

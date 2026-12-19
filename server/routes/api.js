@@ -168,8 +168,10 @@ router.put('/admin/company-settings', requireAuth, requireAdmin, async (req, res
 router.get('/system/health', (req, res) => res.json({ alive: true }));
 router.get(['/system/status', '/system/readiness'], async (req, res) => {
   const db = await getDbStatus();
+  const revision = process.env.RENDER_GIT_COMMIT;
   res.status(db.connected || req.path === '/system/status' ? 200 : 503)
-    .json({ version: '2.2.0', timestamp: new Date().toISOString(), db });
+    .json({ version: '2.2.0', revision: /^[a-f0-9]{40}$/i.test(revision || '') ? revision : undefined,
+      timestamp: new Date().toISOString(), db });
 });
 
 // ================= GLOBAL PATH: MACHINERY MASTER (GLOBAL WAREHOUSE) =================
@@ -430,7 +432,7 @@ router.get('/local/rental-ledger', requireAuth, requireAdmin, async (req, res) =
   try {
     const trace = res.locals.diagnostics;
     const ledger = await getLocalRentalLedger({ trace, options: trace.readOptions, compact: req.query.detail === 'summary' });
-    sendRentalRead(res, ledger);
+    await sendRentalRead(res, ledger);
   } catch (err) {
     respondError(res, err);
   }
@@ -439,7 +441,8 @@ router.get('/local/rental-ledger', requireAuth, requireAdmin, async (req, res) =
 router.get('/local/customers', requireAuth, requireAdmin, async (req, res) => {
   try {
     const trace = res.locals.diagnostics;
-    sendRentalRead(res, await trace.measure('customers.query', () => store.getLocalCustomers(trace.readOptions)));
+    await sendRentalRead(res, await trace.measure('customers.query',
+      () => store.getLocalCustomers(trace.customerReadOptions, trace)));
   } catch (err) {
     respondError(res, err, 500);
   }
@@ -476,7 +479,7 @@ router.delete('/local/customers/:id', requireAuth, requireAdmin, async (req, res
 router.get('/local/payments', requireAuth, requireAdmin, async (req, res) => {
   try {
     const trace = res.locals.diagnostics;
-    sendRentalRead(res, await trace.measure('payments.query', () => store.getLocalPayments(trace.readOptions)));
+    await sendRentalRead(res, await trace.measure('payments.query', () => store.getLocalPayments(trace.readOptions)));
   } catch (err) {
     respondError(res, err, 500);
   }
@@ -587,7 +590,7 @@ router.delete('/local/expenses/:id', requireAuth, requireAdmin, async (req, res)
 router.get('/local/config', requireAuth, requireAdmin, async (req, res) => {
   try {
     const trace = res.locals.diagnostics;
-    sendRentalRead(res, await trace.measure('config.query', () => store.getLocalConfig(undefined, trace.readOptions)));
+    await sendRentalRead(res, await trace.measure('config.query', () => store.getLocalConfig(undefined, trace.readOptions)));
   } catch (err) {
     respondError(res, err, 500);
   }
@@ -606,7 +609,7 @@ router.put('/local/config', requireAuth, requireAdmin, async (req, res) => {
 router.get('/alerts/overview', requireAuth, requireAdmin, async (req, res) => {
   try {
     const trace = res.locals.diagnostics;
-    sendRentalRead(res, await getAlertsOverview({ trace, options: trace.readOptions, summary: req.query.summary === '1' }));
+    await sendRentalRead(res, await getAlertsOverview({ trace, options: trace.readOptions, summary: req.query.summary === '1' }));
   } catch (err) {
     respondError(res, err, 500);
   }
