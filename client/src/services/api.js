@@ -98,6 +98,7 @@ export function setUnauthorizedHandler(handler) {
 // Normalises ALL backend responses into { success: bool, data: any, status?: number }
 // so App.jsx can safely do `if (res.success) setState(res.data)`.
 async function req(url, options = {}) {
+  const { optionalRead, ...fetchOptions } = options;
   const cashier = /\/spare-parts\/(?:yard|auth)\//.test(url);
   const getToken = cashier ? getSpareToken : getAuthToken;
   const locked = () => cashier ? spareReadOnly : readOnly;
@@ -131,17 +132,26 @@ async function req(url, options = {}) {
 
   const request = (async () => {
     const endpoint = url.slice(API_BASE.length).split('?')[0];
+    let phase = 'headers';
+    let requestId;
     try {
       const signal = AbortSignal.timeout(20000);
-      const response = await fetch(url, { ...options, headers, cache: 'no-store', signal });
-      const json = await response.json().catch(() => {
-        signal.throwIfAborted();
-        return null;
-      });
+      const response = await fetch(url, { ...fetchOptions, headers, cache: 'no-store', signal });
+      const headerId = response.headers.get('X-Request-Id');
+      if (headerId && /^[a-f0-9-]{36}$/i.test(headerId)) requestId = headerId;
+      phase = 'download';
+      const body = await response.text();
+      phase = 'parse';
+      let json;
+      try {
+        json = JSON.parse(body);
+      } catch {
+        json = null;
+      }
       const reference = response.headers.get('X-Request-Id') || json?.requestId;
-      const requestId = typeof reference === 'string' && /^[a-f0-9-]{36}$/i.test(reference) ? reference : undefined;
-      const diagnostics = { status: response.status, endpoint, requestId };
-      if ([502, 503, 504].includes(response.status) && token === getToken() && !url.includes('/auth/login')) onUnavailable();
+      requestId = typeof reference === 'string' && /^[a-f0-9-]{36}$/i.test(reference) ? reference : undefined;
+      const diagnostics = { status: response.status, endpoint, requestId, phase: json == null ? phase : undefined };
+      if (!optionalRead && [502, 503, 504].includes(response.status) && token === getToken() && !url.includes('/auth/login')) onUnavailable();
       if (response.status === 401 && token === getToken() && !url.includes('/auth/login')) {
         const onExpired = cashier ? spareExpired : unauthorizedHandler;
         onExpired?.(json);
@@ -162,9 +172,9 @@ async function req(url, options = {}) {
         ? { ...json, ...diagnostics }
         : { success: true, ...diagnostics, data: json };
     } catch (err) {
-      if (token === getToken() && err.name !== 'AbortError') onUnavailable();
+      if (!optionalRead && token === getToken() && err.name !== 'AbortError') onUnavailable();
       const kind = err.name === 'TimeoutError' ? 'timeout' : err.name === 'AbortError' ? 'cancelled' : 'network';
-      return { success: false, endpoint, kind, error: err.message, message: err.message };
+      return { success: false, endpoint, kind, phase, requestId, error: err.message, message: err.message };
     } finally {
       if (fingerprint) {
         mutationVersion++;
@@ -365,11 +375,11 @@ export const api = {
 
   // Alerts
   async getAlertsOverview() {
-    return ensureObject(await req(`${API_BASE}/alerts/overview`));
+    return ensureObject(await req(`${API_BASE}/alerts/overview?summary=1`, { optionalRead: true }));
   },
   async sendCustomerAlert(customerId) { return req(`${API_BASE}/alerts/send/${customerId}`, { method: 'POST' }); },
   async sendBatchAlerts() { return req(`${API_BASE}/alerts/send-batch`, { method: 'POST' }); },
-  async getAlertLogs() { return ensureArray(await req(`${API_BASE}/alerts/logs`)); },
+  async getAlertLogs() { return ensureArray(await req(`${API_BASE}/alerts/logs`, { optionalRead: true })); },
 
   // Audit Export
   async exportFullAudit() { return req(`${API_BASE}/system/export-audit`); },

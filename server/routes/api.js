@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const store = require('../data/store');
 const { getDbStatus, isMongoConnected, databaseUnavailable } = require('../config/db');
-const { beginRequest, respondError } = require('../services/requestDiagnostics');
+const { beginRequest, respondError, sendRentalRead } = require('../services/requestDiagnostics');
 const { randomUUID } = require('node:crypto');
 const { fail, numeric, modelFields, cleanFields, runMutation, transaction, lockChinaCosts } = require('../services/integrity');
 const chinaExpenses = require('../services/chinaOperationalExpenses');
@@ -428,7 +428,9 @@ router.delete('/local/machines/:id', requireAuth, requireAdmin, async (req, res)
 // ================= LOCAL PATH: MASTER CUSTOMERS & FLEET AGREEMENTS =================
 router.get('/local/rental-ledger', requireAuth, requireAdmin, async (req, res) => {
   try {
-    res.json(await getLocalRentalLedger());
+    const trace = res.locals.diagnostics;
+    const ledger = await getLocalRentalLedger({ trace, options: trace.readOptions, compact: req.query.detail === 'summary' });
+    sendRentalRead(res, ledger);
   } catch (err) {
     respondError(res, err);
   }
@@ -436,8 +438,8 @@ router.get('/local/rental-ledger', requireAuth, requireAdmin, async (req, res) =
 
 router.get('/local/customers', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const customers = await store.getLocalCustomers();
-    res.json(customers);
+    const trace = res.locals.diagnostics;
+    sendRentalRead(res, await trace.measure('customers.query', () => store.getLocalCustomers(trace.readOptions)));
   } catch (err) {
     respondError(res, err, 500);
   }
@@ -473,8 +475,8 @@ router.delete('/local/customers/:id', requireAuth, requireAdmin, async (req, res
 // ================= LOCAL PATH: PAYMENTS =================
 router.get('/local/payments', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const payments = await store.getLocalPayments();
-    res.json(payments);
+    const trace = res.locals.diagnostics;
+    sendRentalRead(res, await trace.measure('payments.query', () => store.getLocalPayments(trace.readOptions)));
   } catch (err) {
     respondError(res, err, 500);
   }
@@ -584,8 +586,8 @@ router.delete('/local/expenses/:id', requireAuth, requireAdmin, async (req, res)
 // ================= LOCAL PATH: CONFIG =================
 router.get('/local/config', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const cfg = await store.getLocalConfig();
-    res.json(cfg);
+    const trace = res.locals.diagnostics;
+    sendRentalRead(res, await trace.measure('config.query', () => store.getLocalConfig(undefined, trace.readOptions)));
   } catch (err) {
     respondError(res, err, 500);
   }
@@ -603,8 +605,8 @@ router.put('/local/config', requireAuth, requireAdmin, async (req, res) => {
 // ================= AUTOMATED DUE DATES & ALERTS ENGINE =================
 router.get('/alerts/overview', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const overview = await getAlertsOverview();
-    res.json(overview);
+    const trace = res.locals.diagnostics;
+    sendRentalRead(res, await getAlertsOverview({ trace, options: trace.readOptions, summary: req.query.summary === '1' }));
   } catch (err) {
     respondError(res, err, 500);
   }

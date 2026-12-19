@@ -91,6 +91,26 @@ export default function App() {
     <LegacyApp onSpareLogin={openSpare} initialNotice={notice} />;
 }
 
+const localViewRequirements = {
+  dashboard: ['customers', 'payments', 'expenses', 'partners', 'config'],
+  yard_warehouse: ['fleet'],
+  customers: ['customers', 'payments', 'fleet', 'partners', 'config'],
+  payments: ['payments', 'customers', 'config'],
+  yard_returns: ['customers', 'config'],
+  expenses: ['expenses', 'config'],
+  rental_partners: ['partners', 'customers', 'config'],
+  reports: ['customers', 'fleet', 'payments', 'expenses', 'partners', 'config'],
+  company_settings: ['config']
+};
+
+const snapshotLabels = {
+  connection: 'Connection', global: 'Global China ERP', config: 'Company configuration',
+  fleet: 'Kosgama Fleet', customers: 'Customer records and rental history', payments: 'Collections Ledger',
+  expenses: 'Operating Expenses', partners: 'Renting Partners', alerts: 'Rental alerts', alertLogs: 'Alert history'
+};
+const localWriteRequirements = ['config', 'fleet', 'customers', 'payments', 'expenses', 'partners'];
+const optionalReads = ['alerts', 'alertLogs'];
+
 function LegacyApp({ onSpareLogin, initialNotice }) {
   // Navigation & Authentication State (sessionStorage enforces login prompt on every new browser session / machine)
   const [currentUser, setCurrentUser] = useState(() => {
@@ -133,6 +153,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   const [documentConfig, setDocumentConfig] = useState(null);
   const [scheduleSnapshot] = useState(createSnapshotRefresh);
   const fetchSequence = useRef(0);
+  const validated = useRef(null);
 
   // Toast Helper
   const addToast = useCallback((message, type = 'info') => {
@@ -195,7 +216,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       branchEn: "Ruwanwella Branch"
     }
   });
-  const [alertsData, setAlertsData] = useState({ activeAlerts: [], counts: { total: 0, sevenDays: 0, threeDays: 0, dueToday: 0, overdue: 0 } });
+  const [alertsData, setAlertsData] = useState(null);
   const [alertLogs, setAlertLogs] = useState([]);
 
   // ================= MODAL STATES =================
@@ -255,13 +276,21 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
     const sequence = ++fetchSequence.current;
     const token = api.getAuthToken();
     const mutationVersion = api.getMutationVersion();
+    if (!onlyModule || validated.current?.token !== token || validated.current?.version !== mutationVersion) {
+      validated.current = { token, version: mutationVersion, resources: new Set() };
+    }
+    const resources = validated.current.resources;
     const sameSession = () => sequence === fetchSequence.current && token === api.getAuthToken();
     const isCurrent = () => sameSession() && mutationVersion === api.getMutationVersion();
     const canPublish = () => isCurrent() && !api.hasPendingMutations();
     const markFailed = (module, error) => {
       if (!sameSession()) return;
-      api.setReadOnly(true);
-      setDataStale(true);
+      if (module === 'connection') resources.clear();
+      else resources.delete(module);
+      if (!optionalReads.includes(module)) {
+        api.setReadOnly(true);
+        setDataStale(true);
+      }
       setSnapshotErrors(previous => ({ ...previous, [module]: error.message }));
     };
     const setReady = values => setReadiness(previous => ({
@@ -270,13 +299,16 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
     const refreshModule = (module, load) => withSnapshotRetry(async () => {
       const result = await load(error => markFailed(module, error));
       if (!canPublish()) return undefined;
-      if (result) setSnapshotErrors(previous => ({ ...previous, [module]: null }));
+      if (result) {
+        resources.add(module);
+        setSnapshotErrors(previous => ({ ...previous, [module]: null }));
+      }
       return result;
     }, isCurrent, error => markFailed(module, error));
 
     setLoading(true);
     try {
-      const role = await refreshModule('Connection', async () => {
+      const role = await refreshModule('connection', async () => {
         const status = await api.getSystemStatus();
         if (!isCurrent()) return;
         if (status.success) setDbStatus(status.data);
@@ -295,21 +327,15 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (!role || !canPublish()) return;
       const admin = role === 'ADMIN';
 
-      const config = admin && onlyModule !== 'Global China ERP' && refreshModule('Company configuration', async onFailure => {
-        const [response] = await readSnapshot([['/local/config', api.getLocalConfig]], onFailure);
+      const readResource = (module, endpoint, request, publish) => refreshModule(module, async onFailure => {
+        const [response] = await readSnapshot([[endpoint, request]], onFailure);
         if (!canPublish()) return;
-        const data = response.data;
-        const normalized = {
-          ...data,
-          companyInfo: data.companyInfo || data.company,
-          bankInfo: data.bankInfo || data.bank
-        };
-        setDocumentConfig(normalized);
-        setReady({ config: true });
-        return normalized;
+        if (publish(response.data) === false) throw snapshotFailure(response, endpoint);
+        setReady({ [module]: true });
+        return true;
       });
-
-      const global = (!onlyModule || onlyModule === 'Global China ERP') && refreshModule('Global China ERP', async onFailure => {
+      const selected = module => !onlyModule || [onlyModule].flat().includes(module);
+      const global = selected('global') && refreshModule('global', async onFailure => {
         const requests = [
           ['/global/inventory', api.getGlobalInventory],
           ['/global/machine-ownership-rules', api.getMachineOwnershipRules],
@@ -335,41 +361,39 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         return true;
       });
 
-      const local = admin && (!onlyModule || onlyModule === 'Local Rental ERP') && refreshModule('Local Rental ERP', async onFailure => {
-        const [machines] = await readSnapshot([['/local/machines', api.getLocalMachines]], onFailure);
-        if (!canPublish()) return;
-        const settings = await config;
-        if (!settings || !canPublish()) return;
-        // Start the full-history query after the fleet transaction has released its session.
-        const [ledger, partners, expenses, logs] = await readSnapshot([
-          ['/local/rental-ledger', api.getLocalRentalLedger],
-          ['/local/partners', api.getLocalPartners],
-          ['/local/expenses', api.getLocalExpenses],
-          ['/alerts/logs', api.getAlertLogs]
-        ], onFailure);
-        if (!canPublish()) return;
-        const { customers, payments, alerts } = ledger.data;
-        if (!Array.isArray(customers) || !Array.isArray(payments) || !Array.isArray(alerts?.activeAlerts) ||
-            !Array.isArray(alerts?.allTracked) || !alerts.counts) {
-          throw snapshotFailure(ledger, '/local/rental-ledger');
-        }
-        setLocalMachines(machines.data);
-        setLocalCustomers(customers);
-        setLocalPayments(payments);
-        setLocalPartners(partners.data);
-        setLocalExpenses(expenses.data);
-        setLocalConfig(settings);
-        setAlertsData(alerts);
-        setAlertLogs(logs.data);
-        setReady({ local: true });
-        return true;
-      });
-
-      const [globalReady, localReady] = await Promise.all([global, local, config]);
-      if (canPublish() && globalReady && (!admin || localReady)) {
+      const localReads = [
+        ['config', '/local/config', api.getLocalConfig, data => {
+          const settings = {
+            ...data,
+            companyInfo: data.companyInfo || data.company,
+            bankInfo: data.bankInfo || data.bank
+          };
+          setLocalConfig(settings);
+          setDocumentConfig(settings);
+        }],
+        ['fleet', '/local/machines', api.getLocalMachines, setLocalMachines],
+        ['customers', '/local/customers', api.getLocalCustomers, setLocalCustomers],
+        ['payments', '/local/payments', api.getLocalPayments, setLocalPayments],
+        ['expenses', '/local/expenses', api.getLocalExpenses, setLocalExpenses],
+        ['partners', '/local/partners', api.getLocalPartners, setLocalPartners]
+      ];
+      const runLocal = reads => admin
+        ? reads.filter(([module]) => selected(module)).map(args => readResource(...args))
+        : [];
+      await Promise.all([global, ...runLocal(localReads)]);
+      if (canPublish() && resources.has('global') &&
+          (!admin || localWriteRequirements.every(module => resources.has(module)))) {
         api.setReadOnly(false);
         setDataStale(false);
       }
+      if (!canPublish()) return;
+      await Promise.all(runLocal([
+        ['alerts', '/alerts/overview', api.getAlertsOverview, data => {
+          if (!Array.isArray(data.activeAlerts) || !data.counts) return false;
+          setAlertsData(data);
+        }],
+        ['alertLogs', '/alerts/logs', api.getAlertLogs, setAlertLogs]
+      ]));
     } finally {
       if (sequence === fetchSequence.current) setLoading(false);
     }
@@ -377,12 +401,13 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
 
   const fetchAllData = useCallback(() => scheduleSnapshot(refreshSnapshot, api.getMutationVersion()),
     [refreshSnapshot, scheduleSnapshot]);
-  const retryModule = module => module === 'Connection' ? fetchAllData()
+  const retryModule = module => module === 'connection' ? fetchAllData()
     : scheduleSnapshot(() => refreshSnapshot(module), api.getMutationVersion(), true);
 
   useEffect(() => {
     api.setReadOnly(true);
     setReadiness(null);
+    validated.current = null;
     setDataStale(true);
     setSnapshotErrors({});
     setDocumentConfig(null);
@@ -1106,9 +1131,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         addToast(`Automated alert email dispatched to ${res.data.customerName}!`, "success");
         // Refresh alerts and logs
-        const [alertsRes, logsRes] = await Promise.all([api.getAlertsOverview(), api.getAlertLogs()]);
-        if (alertsRes.success) setAlertsData(alertsRes.data);
-        if (logsRes.success) setAlertLogs(logsRes.data);
+        await retryModule(['alerts', 'alertLogs']);
       } else {
         addToast(res.error || "Failed to send alert email", "error");
       }
@@ -1122,9 +1145,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       const res = await api.sendBatchAlerts();
       if (res.success) {
         addToast(`Batch complete: Dispatched ${res.sentCount} alert emails!`, "success");
-        const [alertsRes, logsRes] = await Promise.all([api.getAlertsOverview(), api.getAlertLogs()]);
-        if (alertsRes.success) setAlertsData(alertsRes.data);
-        if (logsRes.success) setAlertLogs(logsRes.data);
+        await retryModule(['alerts', 'alertLogs']);
       } else {
         addToast(res.error || "Failed to send batch alerts", "error");
       }
@@ -1203,8 +1224,6 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
           addToast(res.error || "Failed to register customer", "error");
         }
       }
-      // Refresh alerts
-      api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
     } catch (err) {
       addToast("Failed to save customer: " + err.message, "error");
     }
@@ -1245,8 +1264,6 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
         fetchAllData();
         addToast(`Assigned ${newRental.model} (${newRental.serialNumber}) to ${customer.name}!`, "success");
-        // refresh alerts
-        api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
         return true;
       }
       addToast(res.error || 'Failed to assign machine to client', 'error');
@@ -1267,7 +1284,6 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
         fetchAllData();
         addToast(`Fleet item ${updatedRental.model || ''} updated!`, "success");
-        api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
       }
     } catch {
       addToast("Failed to update fleet item", "error");
@@ -1285,7 +1301,6 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
         fetchAllData();
         addToast(`Machinery ${deletedItem?.model || ''} removed from fleet & restocked to Central Yard!`, "info");
-        api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
       }
     } catch {
       addToast("Failed to remove fleet machine", "error");
@@ -1318,8 +1333,6 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
           addToast(res.error || "Failed to record payment", "error");
         }
       }
-      // Refresh alerts
-      api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
     } catch (err) {
       addToast("Failed to save payment: " + err.message, "error");
     }
@@ -1332,7 +1345,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setLocalPayments(prev => prev.filter(p => p.id !== id));
         addToast("Payment rolled back.", "info");
-        api.getAlertsOverview().then(r => r.success && setAlertsData(r.data));
+        fetchAllData();
       }
     } catch {
       addToast("Failed to delete payment", "error");
@@ -1650,12 +1663,13 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   const isGlobal = currentPath === 'global';
   const verified = readiness?.token === api.getAuthToken() ? readiness : null;
   const globalReady = verified?.global;
-  const localReady = verified?.local;
+  const localReady = localViewRequirements.dashboard.every(key => verified?.[key]);
+  const activeLocalReady = localViewRequirements[activeLocalTab]?.every(key => verified?.[key]);
   const sparePartsView = !isGlobal && activeLocalTab === 'spare_parts' &&
     currentUser?.role === 'ADMIN' && verified?.role === 'ADMIN';
   const needsCompanyConfig = activeGlobalTab === 'china_import' || activeGlobalTab === 'company_settings';
   const viewReady = isGlobal ? globalReady && (!needsCompanyConfig || verified?.config)
-    : localReady && (activeLocalTab !== 'company_settings' || globalReady);
+    : activeLocalReady;
   const moduleName = isGlobal ? 'Global China ERP' : 'Local Rental ERP';
 
   return (
@@ -1842,7 +1856,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
                       <LayoutDashboard className={`w-4 h-4 ${activeLocalTab === 'dashboard' ? 'text-emerald-400' : 'text-slate-400'}`} />
                       <span>Rental Operations</span>
                     </div>
-                    {alertsData?.counts?.total > 0 && (
+                    {verified?.alerts && alertsData?.counts?.total > 0 && (
                       <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
                     )}
                   </button>
@@ -2030,17 +2044,18 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
 
         {/* ================= MAIN CONTENT VIEWPORT ================= */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6 overflow-y-auto">
-          {dataStale && (
+          {(dataStale || Object.values(snapshotErrors).some(Boolean)) && (
             <div role="status" className="rounded-xl border border-amber-700 bg-amber-950 p-3 text-sm text-amber-100">
-              {viewReady || sparePartsView ? 'Cached data may be stale. Changes are disabled until the ERP reconnects and refreshes.'
-                : `${loading ? 'Loading' : 'Waiting for'} ${moduleName} data.`}
+              {dataStale && (viewReady || sparePartsView
+                ? 'Cached data may be stale. Changes are disabled until the ERP reconnects and refreshes.'
+                : `${loading ? 'Loading' : 'Waiting for'} ${moduleName} data.`)}
               <button type="button" disabled={loading} onClick={fetchAllData} className="ml-3 underline">
                 {loading ? 'Refreshing...' : 'Retry now'}
               </button>
               {Object.entries(snapshotErrors).filter(([, message]) => message).map(([module, message]) => (
                 <p key={module} className="mt-1">{module} · {message}{module !== 'Connection' && (
                   <button type="button" disabled={loading} onClick={() => retryModule(module)} className="ml-3 underline">
-                    Retry {module}
+                    Retry {snapshotLabels[module]}
                   </button>
                 )}</p>
               ))}
@@ -2176,10 +2191,11 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
               {activeLocalTab === 'dashboard' && (
                 <LocalDashboard
                   metrics={localMetrics}
-                  alertsData={alertsData}
+                  alertsData={verified?.alerts && !snapshotErrors.alerts ? alertsData : null}
+                  readOnly={dataStale}
                   onSendAlert={handleSendSingleAlert}
                   onSendBatchAlerts={handleSendBatchAlerts}
-                  onOpenAlertLogs={() => setIsLocalAlertLogsModalOpen(true)}
+                  onOpenAlertLogs={verified?.alertLogs ? () => setIsLocalAlertLogsModalOpen(true) : undefined}
                   activeMonth={viewedLocalMonth || localConfig.activeMonth || '2026-03'}
                   allMonths={localConfig.allMonths || ['2026-01', '2026-02', '2026-03']}
                   onSwitchMonth={handleSwitchLocalMonth}

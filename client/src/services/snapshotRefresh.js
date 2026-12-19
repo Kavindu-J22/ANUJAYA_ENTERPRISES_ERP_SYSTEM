@@ -28,11 +28,11 @@ export function snapshotFailure(response, endpoint) {
   const kind = response?.kind;
   const path = response?.endpoint || endpoint;
   const detail = status && status >= 400 ? `HTTP ${status}`
-    : kind === 'timeout' ? 'request timed out'
-      : kind === 'network' ? 'network error' : 'verification failed';
+    : kind === 'timeout' ? (response.phase === 'download' ? 'timed out downloading the response' : 'timed out waiting for response headers')
+      : kind === 'network' ? 'network error' : response?.phase === 'parse' ? 'invalid JSON response' : 'verification failed';
   const reference = response?.requestId ? ` (request ${response.requestId})` : '';
   return Object.assign(new Error(`${path}: ${detail}${reference}`), {
-    retryable: [408, 429, 502, 503, 504].includes(status) || ['timeout', 'network'].includes(kind)
+    retryable: [408, 429, 502, 503, 504].includes(status) || kind === 'network'
   });
 }
 

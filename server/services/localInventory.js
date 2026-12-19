@@ -108,11 +108,11 @@ function yardAllocationCustomers(session) {
   ]).collation({ locale: 'simple' }).session(session || null);
 }
 
-async function loadYardSnapshot(session, trace) {
+async function loadYardSnapshot(session, trace, options) {
   trace?.stage('LocalMachine.find');
-  const machines = await findYardMachines(session);
+  const machines = await findYardMachines(session).read('primary').setOptions(options);
   trace?.stage('LocalCustomer.aggregate');
-  const customers = await yardAllocationCustomers(session);
+  const customers = await yardAllocationCustomers(session).read('primary').option(options);
   return { machines, customers };
 }
 

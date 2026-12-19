@@ -483,8 +483,156 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     await expectApi(403, 'GET', '/local/rental-ledger', undefined, { token });
   });
 
+  test('rental arrears preserve proration, returns, signed payments and duplicate billing month rules', () => {
+    const { computeCustomerAlertDetails } = require('../services/alertService');
+    const customer = { id: 'alert-fixture', baseOpeningBalance: 500, rentals: [
+      { status: 'Returned', startDate: '2026-01-16', returnDetails: { returnDate: '2026-02-13' },
+        rentRate: 3100, isProratedFirstMonth: true },
+      { status: 'Active', startDate: '2026-02-01', rentRate: 2000 }
+    ] };
+    const payments = [
+      ['January 2026', 600], ['January 2026', -100], ['February 2026', 1500], ['March 2026', 450]
+    ].map(([month, amount]) => ({ customerId: customer.id, month, amount }));
+    const activeMonth = 'March 2026';
+    const allMonths = ['January 2026', 'February 2026', activeMonth];
+    const alert = computeCustomerAlertDetails(customer, { activeMonth, allMonths }, payments);
+    assert.deepEqual([alert.activeRentCount, alert.arrears, alert.monthlyRent, alert.paidInMonth, alert.totalBalanceDue],
+      [1, 5200, 2000, 450, 6750]);
+    assert.equal(alert.dueDate, '2026-03-05');
+    assert.equal(computeCustomerAlertDetails(customer, {
+      activeMonth, allMonths: ['January 2026', 'February 2026', 'January 2026', activeMonth]
+    }, payments).totalBalanceDue, 3150);
+    assert.equal(computeCustomerAlertDetails({ ...customer, isArchived: true }, { activeMonth, allMonths }, payments), null);
+    assert.equal(computeCustomerAlertDetails(customer, { activeMonth: '2026-03' }, payments).dueDate, '2026-08-05');
+  });
+
+  test('authenticated Local reads preserve full histories and send compact alerts for a large ledger', async t => {
+    const Customer = mongoose.model('LocalCustomer');
+    const Payment = mongoose.model('LocalPayment');
+    const Config = mongoose.model('LocalConfig');
+    const alertService = require('../services/alertService');
+    const months = Array.from({ length: 24 }, (_, index) => new Date(2025, index, 1)
+      .toLocaleDateString('en-US', { month: 'long', year: 'numeric' }));
+    const activeMonth = months.at(-1);
+    const customers = Array.from({ length: 300 }, (_, index) => {
+      const id = 'ALERT-BENCH-' + index;
+      return { id, code: id, name: 'Fixture', baseOpeningBalance: 800, isArchived: index % 11 === 0,
+        billingCycleDay: index % 27 + 1, rentals: Array.from({ length: 18 }, (_, i) => ({
+          machineId: id + '-' + i, model: 'Fixture', startDate: '2025-01-16', rentRate: 1200 + i,
+          status: i % 3 === 0 ? 'Active' : 'Returned', isProratedFirstMonth: i % 2 === 0,
+          ...(i % 3 !== 0 && { returnDetails: { returnDate: '2025-12-22', remarks: 'Historical fixture '.repeat(35) } })
+        })) };
+    });
+    const ids = customers.map(customer => customer.id);
+    const payments = customers.flatMap(({ id }) => months.flatMap((month, index) => [
+      { id: id + '-A' + index, customerId: id, month, amount: 300, reference: 'Fixture reference' },
+      { id: id + '-B' + index, customerId: id, month, amount: -50 }
+    ]));
+    const previousConfig = await Config.collection.findOne();
+    let configId;
+    try {
+      if (previousConfig) {
+        await Config.collection.updateOne({ _id: previousConfig._id }, { $set: { activeMonth, allMonths: months } });
+      } else {
+        ({ insertedId: configId } = await Config.collection.insertOne({ activeMonth, allMonths: months }));
+      }
+      await Customer.collection.insertMany(customers);
+      await Payment.collection.insertMany(payments);
+      const measure = async load => {
+        const started = performance.now();
+        const result = await load();
+        return { result, ms: Math.round(performance.now() - started), bytes: Buffer.byteLength(JSON.stringify(result)) };
+      };
+      const before = process.env.ERP_TEST_ALERT_BASELINE;
+      if (before) {
+        const Module = require('node:module');
+        const filename = require.resolve('../services/alertService');
+        const legacy = new Module(filename, module);
+        legacy.filename = filename;
+        legacy.paths = module.paths;
+        legacy._compile((await fs.readFile(before, 'utf8')).replace(/^\uFEFF/, ''), filename);
+        const oldRead = await measure(() => legacy.exports.getLocalRentalLedger());
+        const newRead = await measure(() => alertService.getLocalRentalLedger());
+        assert.deepEqual(newRead.result, oldRead.result);
+        const oldCalc = await measure(() => legacy.exports.buildAlertsOverview(oldRead.result.customers, oldRead.result.payments, { activeMonth, allMonths: months }));
+        const newCalc = await measure(() => alertService.buildAlertsOverview(oldRead.result.customers, oldRead.result.payments, { activeMonth, allMonths: months }));
+        assert.deepEqual(newCalc.result, oldCalc.result);
+        t.diagnostic(`Original/optimized complete ledger service: ${oldRead.ms}/${newRead.ms}ms. Alert calculation: ${oldCalc.ms}/${newCalc.ms}ms.`);
+      }
+      const ledger = await measure(() => expectApi(200, 'GET', '/local/rental-ledger?detail=summary'));
+      const ledgerDetails = await measure(() => expectApi(200, 'GET', '/local/rental-ledger'));
+      assert.ok(ledger.bytes < ledgerDetails.bytes * 0.6);
+      assert.deepEqual(ledger.result.alerts.counts, ledgerDetails.result.alerts.counts);
+      assert.ok(ledger.result.alerts.allTracked.every(row => !('activeRentals' in row) && Object.keys(row.customer).length === 1));
+      const start = performance.now();
+      await expectApi(200, 'GET', '/auth/session');
+      const fleet = require('../data/store');
+      const loadMachines = fleet.getLocalMachines.bind(fleet);
+      t.mock.method(fleet, 'getLocalMachines', async (...args) => {
+        try {
+          return await loadMachines(...args);
+        } catch (error) {
+          t.diagnostic(`Isolated fleet command: ${error.codeName || error.name} ${error.message}`);
+          throw error;
+        }
+      });
+      const [readCustomers, readPayments, summary] = await Promise.all([
+        measure(() => expectApi(200, 'GET', '/local/customers')),
+        measure(() => expectApi(200, 'GET', '/local/payments')),
+        measure(() => expectApi(200, 'GET', '/alerts/overview?summary=1')),
+        ...['/local/machines', '/local/config', '/local/partners', '/local/expenses', '/alerts/logs']
+          .map(route => expectApi(200, 'GET', route))
+      ]);
+      assert.equal(readCustomers.result.filter(customer => ids.includes(customer.id)).length, customers.length);
+      assert.equal(readPayments.result.filter(payment => ids.includes(payment.customerId)).length, payments.length);
+      const fixture = readCustomers.result.find(customer => customer.id === customers[1].id);
+      assert.deepEqual(fixture.rentals, customers[1].rentals);
+      const { allTracked, ...ledgerSummary } = ledger.result.alerts;
+      assert.deepEqual(summary.result, ledgerSummary);
+      t.diagnostic(`Authenticated reads ms/JSON bytes: ${JSON.stringify({
+        compactLedger: [ledger.ms, ledger.bytes], detailedLedger: [ledgerDetails.ms, ledgerDetails.bytes],
+        customers: [readCustomers.ms, readCustomers.bytes], payments: [readPayments.ms, readPayments.bytes],
+        alerts: [summary.ms, summary.bytes], completeLocalReadsMs: Math.round(performance.now() - start)
+      })}`);
+    } finally {
+      await Payment.collection.deleteMany({ customerId: { $in: ids } });
+      await Customer.collection.deleteMany({ id: { $in: ids } });
+      if (previousConfig) await Config.collection.replaceOne({ _id: previousConfig._id }, previousConfig);
+      else if (configId) await Config.collection.deleteOne({ _id: configId });
+    }
+  });
+
+  test('closing a rental-ledger request cancels its outstanding reads', { timeout: 5000 }, async t => {
+    const store = require('../data/store');
+    let entered;
+    let cancelled;
+    const queryStarted = new Promise(resolve => { entered = resolve; });
+    const queryCancelled = new Promise(resolve => { cancelled = resolve; });
+    t.mock.method(store, 'getLocalCustomers', options => new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => {
+        cancelled(options.signal.reason);
+        reject(options.signal.reason);
+      }, { once: true });
+      entered(options);
+    }));
+    const controller = new AbortController();
+    const response = fetch(base + '/local/rental-ledger', {
+      headers: { Authorization: `Bearer ${adminToken}` }, signal: controller.signal
+    });
+    try {
+      const options = await Promise.race([queryStarted, response.then(() => { throw new Error('Query was not held.'); })]);
+      assert.equal(options.maxTimeMS, 15000);
+      controller.abort();
+      await assert.rejects(response, { name: 'AbortError' });
+      assert.equal((await queryCancelled).name, 'AbortError');
+    } finally {
+      controller.abort();
+      await response.catch(() => {});
+    }
+  });
+
   test('Local Machines identifies query and transaction errors, cleans up sessions, and recovers',
-    { timeout: 35000 }, async t => {
+    { timeout: 45000 }, async t => {
     const admin = mongoose.connection.db.admin();
     const failCommand = data => admin.command({ configureFailPoint: 'failCommand', mode: { times: 1 }, data });
     const slowCustomerQuery = {
@@ -493,8 +641,8 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     };
     const startSession = mongoose.startSession.bind(mongoose);
     let closed = 0;
-    t.mock.method(mongoose, 'startSession', async () => {
-      const session = await startSession();
+    t.mock.method(mongoose, 'startSession', async (...options) => {
+      const session = await startSession(...options);
       const close = session.endSession.bind(session);
       session.endSession = async () => { closed++; return close(); };
       return session;
@@ -521,14 +669,17 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       assert.equal(failures.at(-1).mongoCode ?? failures.at(-1).causeCode, 50);
       assert.ok(failures.at(-1).timingsMs['LocalCustomer.aggregate'] >= 200);
 
-      await failCommand({ failCommands: ['commitTransaction'], blockConnection: true, blockTimeMS: 16000 });
-      const transactionFailure = await api('GET', '/local/machines');
-      assert.equal(transactionFailure.status, 504);
-      assert.equal(failures.at(-1).operation, 'transaction.complete');
-      assert.equal(failures.at(-1).category, 'DATABASE_TRANSACTION_TIMEOUT');
+      await failCommand({ ...slowCustomerQuery, blockTimeMS: 16000 });
+      const snapshotFailure = await api('GET', '/local/machines');
+      assert.equal(snapshotFailure.status, 504);
+      assert.equal(failures.at(-1).operation, 'LocalCustomer.aggregate');
       assert.ok(failures.at(-1).durationMs >= 14000);
+      await failCommand({ failCommands: ['commitTransaction'], blockConnection: true, blockTimeMS: 16000 });
+      const { transaction } = require('../services/integrity');
+      await assert.rejects(transaction(session => mongoose.model('LocalMachine').findOne().session(session).lean()),
+        { name: 'MongoOperationTimeoutError' });
       await expectApi(200, 'GET', '/local/machines');
-      assert.equal(closed, 4);
+      assert.equal(closed, 5);
     } finally {
       await admin.command({ configureFailPoint: 'failCommand', mode: 'off' });
     }
@@ -1682,10 +1833,18 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await browser.command('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
           const original = window.fetch.bind(window);
           window.failLocalFleet = true;
+          window.failAlerts = true;
+          window.failCollections = false;
           window.localLedgerReads = 0;
+          window.globalInventoryReads = 0;
           window.fetch = (url, options) => {
-            if (String(url).endsWith('/local/rental-ledger')) window.localLedgerReads++;
-            if (window.failLocalFleet && String(url).endsWith('/local/machines')) {
+            const path = String(url).split('?')[0];
+            if (path.endsWith('/local/rental-ledger')) window.localLedgerReads++;
+            if (path.endsWith('/global/inventory')) window.globalInventoryReads++;
+            if ((window.failLocalFleet && path.endsWith('/local/machines')) ||
+                (window.failAlerts && path.endsWith('/alerts/overview')) ||
+                (window.failCollections && path.endsWith('/local/payments')) ||
+                path.endsWith('/local/rental-ledger')) {
               return Promise.resolve(new Response('{"success":false}', { status: 504 }));
             }
             return original(url, options);
@@ -1698,6 +1857,10 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await browser.waitFor("document.querySelector('main')?.innerText.includes('/local/machines: HTTP 504')");
         assert.equal(await browser.evaluate('window.localLedgerReads'), 0);
         await browser.click('Local Rental ERP (Yard)');
+        await browser.click('Operating Expenses');
+        await browser.waitFor("[...document.querySelectorAll('main h2')].some(node => node.innerText.includes('Expenses'))");
+        await browser.click('Company Settings');
+        await browser.waitFor("[...document.querySelectorAll('main h2')].some(node => node.innerText.includes('Settings'))");
         await browser.click('Spare Parts Inventory');
         await browser.waitFor("document.querySelector('main')?.innerText.includes('Fixture browser bearing')");
         assert.equal(await browser.evaluate("[...document.querySelectorAll('main button')].find(button => button.innerText === 'Add new spare part')?.disabled"), true);
@@ -1707,7 +1870,24 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await browser.waitFor("[...document.querySelectorAll('main button')].some(button => button.innerText === 'Retry now' && !button.disabled)");
         await browser.evaluate("window.failLocalFleet = false; window.dispatchEvent(new Event('online'))");
         await browser.waitFor(`!(${readOnlySource})`);
-        assert.equal(await browser.evaluate('window.localLedgerReads'), 1);
+        assert.equal(await browser.evaluate('window.localLedgerReads'), 0);
+        await browser.click('Local Rental ERP (Yard)');
+        await browser.click('Kosgama Fleet');
+        await browser.waitFor("[...document.querySelectorAll('main h2')].some(node => node.innerText.includes('Rental Machinery Master'))");
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('/alerts/overview: HTTP 504')");
+        await browser.waitFor("[...document.querySelectorAll('main button')].some(button => button.innerText === 'Retry now' && !button.disabled)");
+        await browser.evaluate("window.failCollections = true; window.dispatchEvent(new Event('online'))");
+        await browser.waitFor("[...document.querySelectorAll('main button')].some(button => button.innerText === 'Retry Collections Ledger' && !button.disabled)");
+        assert.equal(await browser.evaluate(readOnlySource), true);
+        const globalReads = await browser.evaluate('window.globalInventoryReads');
+        await browser.evaluate("window.failCollections = false");
+        await browser.click('Retry Collections Ledger');
+        await browser.waitFor(`!(${readOnlySource})`);
+        assert.equal(await browser.evaluate('window.globalInventoryReads'), globalReads);
+        await browser.click('Global Sales ERP (China)');
+        await browser.click('Fleet Warehouse');
+        await browser.waitFor(`${value('M-STABLE')} === '46'`);
+        await browser.evaluate("window.failAlerts = false");
         await browser.evaluate(`(() => {
           const original = window.fetch.bind(window);
           let failOnce = true;
