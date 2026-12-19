@@ -538,6 +538,50 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       }
       await Customer.collection.insertMany(customers);
       await Payment.collection.insertMany(payments);
+      const network = async () => (await mongoose.connection.db.admin().command({ serverStatus: 1 })).network;
+      const samples = [];
+      let baselineRows;
+      for (const optimized of [false, true]) {
+        const client = new MongoClient(process.env.MONGO_URI, {
+          compressors: optimized ? ['zlib'] : ['none'], monitorCommands: true,
+          serverSelectionTimeoutMS: 5000
+        });
+        let batches = 0;
+        client.on('commandSucceeded', event => {
+          if (['find', 'getMore'].includes(event.commandName)) batches++;
+        });
+        await client.connect();
+        try {
+          const collection = client.db().collection(Customer.collection.name);
+          const before = await network();
+          const started = performance.now();
+          const cursor = collection.find({}, {
+            sort: optimized ? { createdAt: 1, _id: 1 } : { createdAt: 1 },
+            ...(optimized && { batchSize: 1000 })
+          });
+          const first = await cursor.next();
+          const firstMs = Math.round(performance.now() - started);
+          const rows = first ? [first, ...await cursor.toArray()] : [];
+          const ms = Math.round(performance.now() - started);
+          const after = await network();
+          samples.push({ optimized, firstMs, ms, batches, rows: rows.length,
+            physicalBytes: Number(after.physicalBytesOut) - Number(before.physicalBytesOut) });
+          if (!optimized) {
+            baselineRows = rows;
+            const explain = await collection.find().sort({ createdAt: 1 }).explain('executionStats');
+            t.diagnostic(`Original query plan: ${JSON.stringify({
+              plan: explain.queryPlanner.winningPlan,
+              documentsExamined: explain.executionStats.totalDocsExamined,
+              executionMs: explain.executionStats.executionTimeMillis
+            })}`);
+          } else assert.deepEqual(rows, baselineRows);
+        } finally {
+          await client.close();
+        }
+      }
+      t.diagnostic(`Customer wire benchmark: ${JSON.stringify(samples)}`);
+      assert.ok(samples[1].physicalBytes < samples[0].physicalBytes / 2);
+      assert.ok(samples[1].batches <= samples[0].batches);
       const measure = async load => {
         const started = performance.now();
         const result = await load();
@@ -587,6 +631,24 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       assert.equal(readPayments.result.filter(payment => ids.includes(payment.customerId)).length, payments.length);
       const fixture = readCustomers.result.find(customer => customer.id === customers[1].id);
       assert.deepEqual(fixture.rentals, customers[1].rentals);
+      const compressedResponse = await fetch(base + '/local/customers', {
+        headers: { Authorization: `Bearer ${adminToken}`, 'Accept-Encoding': 'gzip' }
+      });
+      assert.equal(compressedResponse.status, 200);
+      assert.equal(compressedResponse.headers.get('Content-Encoding'), 'gzip');
+      assert.ok(Number(compressedResponse.headers.get('Content-Length')) < readCustomers.bytes / 2);
+      assert.deepEqual(await compressedResponse.json(), readCustomers.result);
+      t.diagnostic(`Customer JSON bytes ${readCustomers.bytes}; gzip transfer bytes ${compressedResponse.headers.get('Content-Length')}`);
+      const diagnostic = await promisify(execFile)(process.execPath,
+        [path.join(__dirname, '../scripts/diagnoseCustomerReads.js')], { windowsHide: true });
+      const reports = diagnostic.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+      const collectionReport = reports.find(row => row.name === 'collection');
+      const readReport = reports.find(row => row.name === 'completeCustomerRead');
+      assert.equal(collectionReport.documents, customers.length);
+      assert.equal(collectionReport.rentalCount, customers.length * 18);
+      assert.equal(readReport.documents, customers.length);
+      assert.equal(readReport.rentalCount, customers.length * 18);
+      assert.doesNotMatch(diagnostic.stdout, /ALERT-BENCH-|Historical fixture/);
       const { allTracked, ...ledgerSummary } = ledger.result.alerts;
       assert.deepEqual(summary.result, ledgerSummary);
       t.diagnostic(`Authenticated reads ms/JSON bytes: ${JSON.stringify({
@@ -599,6 +661,50 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       await Customer.collection.deleteMany({ id: { $in: ids } });
       if (previousConfig) await Config.collection.replaceOne({ _id: previousConfig._id }, previousConfig);
       else if (configId) await Config.collection.deleteOne({ _id: configId });
+    }
+  });
+
+  test('full customer cursor retains legacy fields and one snapshot across multiple batches', async t => {
+    const Customer = mongoose.model('LocalCustomer');
+    const store = require('../data/store');
+    const ids = Array.from({ length: 1002 }, (_, index) => 'CUSTOMER-CURSOR-' + String(index).padStart(4, '0'));
+    const records = ids.map((id, index) => ({
+      id, name: id, code: id, createdAt: new Date(2025, 0, 1),
+      baseOpeningBalance: index, legacyMetadata: { preserve: true },
+      rentals: [{ machineId: id, status: index % 2 ? 'Active' : 'Returned', legacyNotes: 'Preserve this history' }]
+    }));
+    await Customer.collection.insertMany(records);
+    const before = await Customer.find({ id: { $in: ids } }).sort({ createdAt: 1, _id: 1 }).lean();
+    const originalFind = Customer.collection.find.bind(Customer.collection);
+    let entered;
+    let release;
+    const started = new Promise(resolve => { entered = resolve; });
+    const writerFinished = new Promise(resolve => { release = resolve; });
+    const hook = t.mock.method(Customer.collection, 'find', (...args) => {
+      const cursor = originalFind(...args);
+      const toArray = cursor.toArray.bind(cursor);
+      cursor.toArray = async () => {
+        entered();
+        await writerFinished;
+        return toArray();
+      };
+      return cursor;
+    });
+    const pending = store.getLocalCustomers();
+    try {
+      await Promise.race([started, pending.then(() => { throw new Error('Customer cursor was not held.'); })]);
+      await Customer.collection.updateOne({ id: ids.at(-1) }, { $set: { baseOpeningBalance: -999 } });
+      release();
+      const snapshot = (await pending).filter(row => ids.includes(row.id));
+      assert.deepEqual(snapshot, before);
+      hook.mock.restore();
+      const current = await expectApi(200, 'GET', '/local/customers');
+      assert.equal(current.find(row => row.id === ids.at(-1)).baseOpeningBalance, -999);
+      assert.equal(current.filter(row => ids.includes(row.id)).length, records.length);
+    } finally {
+      release();
+      await pending.catch(() => {});
+      await Customer.collection.deleteMany({ id: { $in: ids } });
     }
   });
 
@@ -621,7 +727,7 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     });
     try {
       const options = await Promise.race([queryStarted, response.then(() => { throw new Error('Query was not held.'); })]);
-      assert.equal(options.maxTimeMS, 15000);
+      assert.equal(options.maxTimeMS, 40000);
       controller.abort();
       await assert.rejects(response, { name: 'AbortError' });
       assert.equal((await queryCancelled).name, 'AbortError');
@@ -1835,6 +1941,7 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
           window.failLocalFleet = true;
           window.failAlerts = true;
           window.failCollections = false;
+          window.failCustomers = false;
           window.localLedgerReads = 0;
           window.globalInventoryReads = 0;
           window.fetch = (url, options) => {
@@ -1844,6 +1951,7 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
             if ((window.failLocalFleet && path.endsWith('/local/machines')) ||
                 (window.failAlerts && path.endsWith('/alerts/overview')) ||
                 (window.failCollections && path.endsWith('/local/payments')) ||
+                (window.failCustomers && path.endsWith('/local/customers')) ||
                 path.endsWith('/local/rental-ledger')) {
               return Promise.resolve(new Response('{"success":false}', { status: 504 }));
             }
@@ -1884,6 +1992,17 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await browser.click('Retry Collections Ledger');
         await browser.waitFor(`!(${readOnlySource})`);
         assert.equal(await browser.evaluate('window.globalInventoryReads'), globalReads);
+        await browser.evaluate("window.failCustomers = true; window.dispatchEvent(new Event('online'))");
+        await browser.waitFor("[...document.querySelectorAll('main button')].some(button => button.innerText === 'Retry Customer records and rental history' && !button.disabled)");
+        assert.equal(await browser.evaluate(readOnlySource), true);
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('Rental Machinery Master')");
+        await browser.click('Operating Expenses');
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('Yard Operational & Technician Expenses')");
+        await browser.click('Company Settings');
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('Company Settings')");
+        await browser.evaluate("window.failCustomers = false");
+        await browser.click('Retry Customer records and rental history');
+        await browser.waitFor(`!(${readOnlySource})`);
         await browser.click('Global Sales ERP (China)');
         await browser.click('Fleet Warehouse');
         await browser.waitFor(`${value('M-STABLE')} === '46'`);

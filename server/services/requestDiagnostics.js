@@ -1,5 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
+const { gzip } = require('node:zlib');
+const { promisify } = require('node:util');
 const { classifyDatabaseError, databaseUnavailable } = require('../config/db');
 
 const round = value => Math.round(value * 10) / 10;
@@ -8,9 +10,13 @@ const errorName = error => /^[A-Za-z]{1,64}(?:Error|Exception)$/.test(error?.nam
 const labels = ['TransientTransactionError', 'UnknownTransactionCommitResult', 'RetryableWriteError',
   'NoWritesPerformed', 'ResetPool', 'InterruptInUseConnections'];
 const rentalReads = new Set(['/local/rental-ledger', '/local/customers', '/local/payments', '/local/config', '/alerts/overview']);
+const fullCustomerReads = new Set(['/local/rental-ledger', '/local/customers']);
+const gzipAsync = promisify(gzip);
 
 function beginRequest(req, res, next) {
   const requestId = randomUUID();
+  const client = req.get('X-ERP-Client');
+  const clientRevision = /^[a-f0-9]{40}$/i.test(client || '') || client === 'independent-customer-read' ? client : undefined;
   const started = performance.now();
   const timingsMs = {};
   let operation = 'database.availability';
@@ -26,8 +32,9 @@ function beginRequest(req, res, next) {
   };
   if (req.method === 'GET' && rentalReads.has(req.path)) {
     const route = req.path;
+    const fullHistory = fullCustomerReads.has(route);
     const controller = new AbortController();
-    const deadline = AbortSignal.timeout(17000);
+    const deadline = AbortSignal.timeout(fullHistory ? 45000 : 17000);
     const signal = AbortSignal.any([controller.signal, deadline]);
     const measurements = {};
     const counts = {};
@@ -37,6 +44,7 @@ function beginRequest(req, res, next) {
     Object.assign(trace, {
       counts,
       readOptions: { signal, maxTimeMS: 15000 },
+      customerReadOptions: { signal, maxTimeMS: fullHistory ? 40000 : 15000 },
       async measure(name, read) {
         const start = performance.now();
         try {
@@ -70,6 +78,7 @@ function beginRequest(req, res, next) {
         event: 'api.rental_read',
         requestId,
         route,
+        clientRevision,
         status: closed && !res.headersSent ? 499 : res.statusCode,
         headersSent: res.headersSent,
         closed,
@@ -78,7 +87,8 @@ function beginRequest(req, res, next) {
         timingsMs,
         workMs: Object.fromEntries(Object.entries(measurements).map(([key, value]) => [key, round(value)])),
         counts,
-        jsonBytes: trace.jsonBytes
+        jsonBytes: trace.jsonBytes,
+        responseBytes: trace.responseBytes
       }));
       controller.abort();
     };
@@ -92,6 +102,7 @@ function beginRequest(req, res, next) {
     console.warn(JSON.stringify({
       event: 'api.request_failed',
       requestId,
+      clientRevision,
       method: req.method,
       route: req.path === '/local/machines' ? '/local/machines' : req.route?.path,
       status,
@@ -133,7 +144,7 @@ function beginRequest(req, res, next) {
   next();
 }
 
-function sendRentalRead(res, value) {
+async function sendRentalRead(res, value) {
   const trace = res.locals.diagnostics;
   if (res.destroyed) return;
   if (trace.readOptions.signal.aborted) {
@@ -142,8 +153,23 @@ function sendRentalRead(res, value) {
   trace.stage('response.serialize');
   const json = trace.measureSync('response.json', () => JSON.stringify(value));
   trace.jsonBytes = Buffer.byteLength(json);
+  let body = json;
+  if (fullCustomerReads.has(res.req.path)) {
+    res.vary('Accept-Encoding');
+    if (trace.jsonBytes >= 1024 && res.req.acceptsEncodings('gzip')) {
+      trace.stage('response.compress');
+      body = await trace.measure('response.gzip', () => gzipAsync(json, { level: 1 }));
+      res.set('Content-Encoding', 'gzip');
+    }
+  }
+  if (res.destroyed) return;
+  if (trace.readOptions.signal.aborted) {
+    res.removeHeader('Content-Encoding');
+    throw Object.assign(new Error('Rental response deadline exceeded.'), { status: 504 });
+  }
+  trace.responseBytes = Buffer.byteLength(body);
   trace.stage('response.flush');
-  return res.type('json').send(json);
+  return res.type('json').send(body);
 }
 
 function respondError(res, error, fallback = 500) {

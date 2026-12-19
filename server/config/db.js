@@ -57,6 +57,10 @@ async function connectDB({ retry = false } = {}) {
   if (!connecting) {
     connecting = mongoose.connect(uri, {
       serverSelectionTimeoutMS: 5000,
+      // Full customer histories are retained. Compress BSON messages on the
+      // database connection to reduce transfer cost on remote replica sets.
+      compressors: ['zlib'],
+      zlibCompressionLevel: 1,
       writeConcern: { w: 'majority' }
     }).then(() => true).catch(() => {
       console.warn('[Database] Unable to establish MongoDB connection.');
