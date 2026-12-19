@@ -17,7 +17,7 @@ const ChinaShipment = require('../models/ChinaShipment');
 
 const { fail, numeric, cleanFields, modelFields, runMutation, transaction, lockLocalInventory, getAuditEvents } = require('../services/integrity');
 const { idQuery: toIdQuery, grossStock, activeSold, saleFields, globalMachineFields, checkSaleMovement } = require('../services/globalInventory');
-const { allocations, loadYard, validateAllocations, prepareRentals, auditAllocationChanges } = require('../services/localInventory');
+const { allocations, loadYard, loadYardSnapshot, validateAllocations, prepareRentals, auditAllocationChanges } = require('../services/localInventory');
 const { withSummary, receiveChinaShipmentStock } = require('../services/chinaInventory');
 
 function replayDocument(Model) {
@@ -251,7 +251,7 @@ const store = {
   // ═══════════════ LOCAL MACHINES ═══════════════
   async getLocalMachines(trace) {
     return transaction(async session => {
-      const { machines, customers } = await loadYard(session, trace);
+      const { machines, customers } = await loadYardSnapshot(session, trace);
       trace?.stage('inventory.allocations');
       const { counts } = allocations(customers, machines, { indexMachines: true });
       return machines.map(machine => {

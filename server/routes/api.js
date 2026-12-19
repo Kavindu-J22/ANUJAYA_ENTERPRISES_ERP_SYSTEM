@@ -26,6 +26,7 @@ router.use((req, res, next) => {
   return respondError(res, databaseUnavailable());
 });
 const {
+  getLocalRentalLedger,
   getAlertsOverview,
   triggerAlertEmailForCustomer,
   triggerBatchAlerts
@@ -425,6 +426,14 @@ router.delete('/local/machines/:id', requireAuth, requireAdmin, async (req, res)
 });
 
 // ================= LOCAL PATH: MASTER CUSTOMERS & FLEET AGREEMENTS =================
+router.get('/local/rental-ledger', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    res.json(await getLocalRentalLedger());
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 router.get('/local/customers', requireAuth, requireAdmin, async (req, res) => {
   try {
     const customers = await store.getLocalCustomers();

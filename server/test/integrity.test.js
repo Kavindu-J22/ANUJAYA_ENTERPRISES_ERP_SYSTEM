@@ -311,11 +311,14 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
   test('Local Machines reads legacy rentals and stock from one snapshot, including a large rental history', async t => {
     const Machine = mongoose.model('LocalMachine');
     const Customer = mongoose.model('LocalCustomer');
+    const store = require('../data/store');
+    const { allocations, loadYard, yardAllocationCustomers } = require('../services/localInventory');
+    const { transaction } = require('../services/integrity');
     const id = 'Y-SNAPSHOT';
     const customerId = 'C-SNAPSHOT';
     const active = { status: 'Active', yardMachineId: id, serialNumber: 'yard batch' };
     const rentals = [
-      ...Array.from({ length: 8000 }, (_, index) => ({ ...active, machineId: 'R-' + index })),
+      ...Array.from({ length: 80 }, (_, index) => ({ ...active, machineId: 'R-' + index })),
       { status: 'Active', machineCode: '  SNAPSHOT   01 ' },
       { status: 'Active', model: 'test legacy model' },
       { ...active, status: 'Returned' },
@@ -323,16 +326,26 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       { ...active, isPartnerMachine: true, partnerId: 'FIXTURE-PARTNER' },
       { ...active, yardMachineId: 'REMOVED-YARD-ID', machineCode: 'snapshot 01' }
     ];
+    const archivedHistories = Array.from({ length: 96 }, (_, index) => ({
+      id: `C-SNAPSHOT-HISTORY-${index}`,
+      rentals: Array.from({ length: 125 }, (_, rental) => ({
+        ...active, machineId: `OLD-${rental}`, status: 'Returned',
+        returnDetails: { remarks: 'history '.repeat(96), returnDate: '2026-09-15' }
+      }))
+    }));
     await Machine.collection.insertOne({
       id, machineCode: 'snapshot 01', brand: 'Test', model: 'Legacy Model', totalYardStock: 8100
     });
     await Customer.collection.insertOne({ id: customerId, code: customerId, name: 'Fixture', rentals });
+    await Customer.collection.insertMany(archivedHistories);
     try {
       for (const [name, query] of [
         ['machines', Machine.find().sort({ id: 1 }).lean()],
-        ['customers', Customer.find().select('id rentals').lean()]
+        ['customers before', Customer.find().select('id rentals').lean()],
+        ['customers after', yardAllocationCustomers()]
       ]) {
-        const plan = await query.explain('executionStats');
+        const explain = await query.explain('executionStats');
+        const plan = explain.stages?.find(stage => stage.$cursor)?.$cursor || explain;
         t.diagnostic(`${name}: ${JSON.stringify({
           plan: plan.queryPlanner.winningPlan,
           docsExamined: plan.executionStats.totalDocsExamined,
@@ -340,23 +353,56 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
           executionMs: plan.executionStats.executionTimeMillis
         })}`);
       }
-      const started = performance.now();
-      const marks = [];
-      const trace = { stage(operation) { this.operation = operation; marks.push([operation, performance.now()]); } };
-      const results = await require('../data/store').getLocalMachines(trace);
-      assert.equal(results.find(machine => machine.id === id).availableInYard, 98);
-      t.diagnostic(`Snapshot stages (ms): ${JSON.stringify(marks.slice(0, -1).map(([stage, time], i) =>
-        [stage, Math.round(marks[i + 1][1] - time)]))}; total ${Math.round(performance.now() - started)}ms`);
+      const measure = async run => {
+        const start = performance.now();
+        const result = await run();
+        return { result, ms: Math.round(performance.now() - start) };
+      };
+      const full = await measure(() => Customer.find().select('id rentals').lean());
+      const projected = await measure(() => yardAllocationCustomers());
+      const rentalCount = rows => rows.reduce((total, row) => total + row.rentals.length, 0);
+      const bytes = rows => rows.reduce((total, row) => total + mongoose.mongo.BSON.calculateObjectSize(row), 0);
+      const summarize = sample => ({ ms: sample.ms, rentals: rentalCount(sample.result), bytes: bytes(sample.result) });
+      assert.equal(rentalCount(full.result), 12086);
+      assert.equal(rentalCount(projected.result), 85);
+      assert.ok(bytes(projected.result) < bytes(full.result) / 100);
+      const machines = await Machine.find().lean();
+      assert.deepEqual(allocations(projected.result, machines, { indexMachines: true }), allocations(full.result, machines));
+      const beforeSnapshot = trace => transaction(async session => {
+        const { machines, customers } = await loadYard(session, trace);
+        const { counts } = allocations(customers, machines, { indexMachines: true });
+        return machines.map(machine => {
+          const onRentCount = counts.get(machine.id) || 0;
+          return { ...machine, onRentCount, availableInYard: Math.max(0, (machine.totalYardStock ?? 0) - onRentCount) };
+        });
+      });
+      const before = await measure(beforeSnapshot);
+      const after = await measure(() => store.getLocalMachines());
+      assert.deepEqual(after.result, before.result);
+      t.diagnostic(`Performance: ${JSON.stringify({
+        customers: { before: summarize(full), after: summarize(projected) },
+        snapshot: { beforeMs: before.ms, afterMs: after.ms }
+      })}`);
 
       const { token } = await expectApi(200, 'POST', '/auth/login', {
         role: 'ADMIN', path: 'local', password: process.env.ADMIN_INITIAL_PASSWORD
       });
+      const baselineGetter = t.mock.method(store, 'getLocalMachines', beforeSnapshot);
+      let baseline;
+      try {
+        baseline = await measure(() => expectApi(200, 'GET', '/local/machines', undefined, { token }));
+      } finally {
+        baselineGetter.mock.restore();
+      }
+      const optimized = await measure(() => expectApi(200, 'GET', '/local/machines', undefined, { token }));
+      assert.deepEqual(optimized.result, baseline.result);
+      t.diagnostic(`Authenticated GET (ms): before ${baseline.ms}, after ${optimized.ms}`);
       for (let read = 0; read < 3; read++) {
         const machines = await expectApi(200, 'GET', '/local/machines', undefined, { token });
         const machine = machines.find(item => item.id === id);
         assert.equal(machine.machineCode, 'snapshot 01');
-        assert.equal(machine.onRentCount, 8002);
-        assert.equal(machine.availableInYard, 98);
+        assert.equal(machine.onRentCount, 82);
+        assert.equal(machine.availableInYard, 8018);
         assert.equal(machine.totalYardStock, 8100);
       }
       await expectApi(200, 'POST', '/auth/logout', undefined, { token });
@@ -364,8 +410,77 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       assert.deepEqual((await Customer.collection.findOne({ id: customerId })).rentals, rentals);
     } finally {
       await Customer.collection.deleteOne({ id: customerId });
+      await Customer.collection.deleteMany({ id: { $in: archivedHistories.map(row => row.id) } });
       await Machine.collection.deleteOne({ id });
     }
+  });
+
+  test('Local Machines keeps one snapshot through a concurrent stock and rental update', { timeout: 10000 }, async t => {
+    const Machine = mongoose.model('LocalMachine');
+    const Customer = mongoose.model('LocalCustomer');
+    const { transaction } = require('../services/integrity');
+    const id = 'Y-SNAPSHOT-CONCURRENT';
+    const customerId = 'C-SNAPSHOT-CONCURRENT';
+    await Machine.collection.insertOne({ id, machineCode: id, model: 'Fixture', totalYardStock: 5 });
+    await Customer.collection.insertOne({
+      id: customerId, rentals: [{ status: 'Active', yardMachineId: id }]
+    });
+    let queryReached;
+    let release;
+    const ready = new Promise(resolve => { queryReached = resolve; });
+    const waitForWriter = new Promise(resolve => { release = resolve; });
+    const aggregate = Customer.aggregate.bind(Customer);
+    const hook = t.mock.method(Customer, 'aggregate', (...args) => {
+      const query = aggregate(...args);
+      const exec = query.exec.bind(query);
+      query.exec = async () => {
+        queryReached();
+        await waitForWriter;
+        return exec();
+      };
+      return query;
+    });
+    const read = expectApi(200, 'GET', '/local/machines');
+    try {
+      await Promise.race([ready, read.then(() => { throw new Error('Allocation query was never held.'); })]);
+      await transaction(async session => {
+        await Machine.collection.updateOne({ id }, { $set: { totalYardStock: 6 } }, { session });
+        await Customer.collection.updateOne({ id: customerId }, { $set: { 'rentals.0.status': 'Returned' } }, { session });
+      });
+      release();
+      const old = (await read).find(machine => machine.id === id);
+      assert.deepEqual([old.totalYardStock, old.onRentCount, old.availableInYard], [5, 1, 4]);
+      hook.mock.restore();
+      const current = (await expectApi(200, 'GET', '/local/machines')).find(machine => machine.id === id);
+      assert.deepEqual([current.totalYardStock, current.onRentCount, current.availableInYard], [6, 0, 6]);
+      for (const rentals of [{ status: 'Active' }, [null]]) {
+        await Customer.collection.updateOne({ id: customerId }, { $set: { rentals } });
+        const invalid = await expectApi(500, 'GET', '/local/machines');
+        assert.equal(invalid.success, false);
+      }
+    } finally {
+      release();
+      await read.catch(() => {});
+      await Customer.collection.deleteOne({ id: customerId });
+      await Machine.collection.deleteOne({ id });
+    }
+  });
+
+  test('Local Rental ledger reuses one customer and payment read for its alerts', async t => {
+    const store = require('../data/store');
+    const customers = t.mock.method(store, 'getLocalCustomers');
+    const payments = t.mock.method(store, 'getLocalPayments');
+    const result = await expectApi(200, 'GET', '/local/rental-ledger');
+    assert.equal(customers.mock.callCount(), 1);
+    assert.equal(payments.mock.callCount(), 1);
+    assert.deepEqual(result.customers, await expectApi(200, 'GET', '/local/customers'));
+    assert.deepEqual(result.payments, await expectApi(200, 'GET', '/local/payments'));
+    assert.deepEqual(result.alerts, await expectApi(200, 'GET', '/alerts/overview'));
+    await expectApi(401, 'GET', '/local/rental-ledger', undefined, { token: '' });
+    const { token } = await expectApi(200, 'POST', '/auth/login', {
+      role: 'PARTNER', path: 'global', pin: process.env.PARTNER_ACCESS_PIN
+    });
+    await expectApi(403, 'GET', '/local/rental-ledger', undefined, { token });
   });
 
   test('Local Machines identifies query and transaction errors, cleans up sessions, and recovers',
@@ -373,7 +488,7 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     const admin = mongoose.connection.db.admin();
     const failCommand = data => admin.command({ configureFailPoint: 'failCommand', mode: { times: 1 }, data });
     const slowCustomerQuery = {
-      failCommands: ['find'], namespace: `${testDatabase}.localcustomers`,
+      failCommands: ['aggregate'], namespace: `${testDatabase}.localcustomers`,
       blockConnection: true, blockTimeMS: 250
     };
     const startSession = mongoose.startSession.bind(mongoose);
@@ -401,10 +516,10 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
       assert.equal(queryFailure.status, 504);
       assert.equal(queryFailure.requestId, queryFailure.body.requestId);
       assert.equal(failures.at(-1).requestId, queryFailure.requestId);
-      assert.equal(failures.at(-1).operation, 'LocalCustomer.find');
+      assert.equal(failures.at(-1).operation, 'LocalCustomer.aggregate');
       assert.equal(failures.at(-1).category, 'DATABASE_QUERY_TIMEOUT');
       assert.equal(failures.at(-1).mongoCode ?? failures.at(-1).causeCode, 50);
-      assert.ok(failures.at(-1).timingsMs['LocalCustomer.find'] >= 200);
+      assert.ok(failures.at(-1).timingsMs['LocalCustomer.aggregate'] >= 200);
 
       await failCommand({ failCommands: ['commitTransaction'], blockConnection: true, blockTimeMS: 16000 });
       const transactionFailure = await api('GET', '/local/machines');
@@ -426,7 +541,7 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     const baseline = await mongoose.connection.db.collections();
     const snapshots = () => Promise.all(baseline.map(collection => collection.find().sort({ _id: 1 }).toArray()));
     const before = await snapshots();
-    const reads = ['/global/machines', '/global/sales', '/global/config', '/local/config', '/local/machines',
+    const reads = ['/global/machines', '/global/sales', '/global/config', '/local/config', '/local/machines', '/local/rental-ledger',
       '/global/disbursements', '/global/china-shipments', '/global/machine-ownership-rules', '/alerts/overview', '/alerts/logs', '/system/export-audit'];
     for (let attempt = 0; attempt < 2; attempt++) {
       for (const endpoint of reads) await expectApi(200, 'GET', endpoint);
@@ -1564,10 +1679,35 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await browser.waitFor("document.body.innerText.includes('Physical Goods Receipt & Warehouse Stock Intake')");
         await browser.click('Fleet Warehouse');
         await browser.waitFor(`${value('M-STABLE')} === '46'`);
+        await browser.command('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+          const original = window.fetch.bind(window);
+          window.failLocalFleet = true;
+          window.localLedgerReads = 0;
+          window.fetch = (url, options) => {
+            if (String(url).endsWith('/local/rental-ledger')) window.localLedgerReads++;
+            if (window.failLocalFleet && String(url).endsWith('/local/machines')) {
+              return Promise.resolve(new Response('{"success":false}', { status: 504 }));
+            }
+            return original(url, options);
+          };
+        })()` });
         await browser.command('Page.reload');
         await browser.waitFor("document.querySelector('main')?.innerText.includes('Consortium Executive')");
         await browser.click('Fleet Warehouse');
         await browser.waitFor(`${value('M-STABLE')} === '46'`);
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('/local/machines: HTTP 504')");
+        assert.equal(await browser.evaluate('window.localLedgerReads'), 0);
+        await browser.click('Local Rental ERP (Yard)');
+        await browser.click('Spare Parts Inventory');
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('Fixture browser bearing')");
+        assert.equal(await browser.evaluate("[...document.querySelectorAll('main button')].find(button => button.innerText === 'Add new spare part')?.disabled"), true);
+        await browser.click('Global Sales ERP (China)');
+        await browser.click('Fleet Warehouse');
+        await browser.waitFor(`${value('M-STABLE')} === '46'`);
+        await browser.waitFor("[...document.querySelectorAll('main button')].some(button => button.innerText === 'Retry now' && !button.disabled)");
+        await browser.evaluate("window.failLocalFleet = false; window.dispatchEvent(new Event('online'))");
+        await browser.waitFor(`!(${readOnlySource})`);
+        assert.equal(await browser.evaluate('window.localLedgerReads'), 1);
         await browser.evaluate(`(() => {
           const original = window.fetch.bind(window);
           let failOnce = true;

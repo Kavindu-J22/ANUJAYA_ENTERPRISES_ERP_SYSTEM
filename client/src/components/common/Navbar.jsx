@@ -22,6 +22,7 @@ export function Navbar({
   currentLang,
   onToggleLang,
   usdRate = 330,
+  showUsdRate = true,
   onUsdRateChange,
   dbStatus,
   dataStale,
@@ -142,13 +143,14 @@ export function Navbar({
             </div>
 
             {/* Global USD Rate (Active on Global Path - Fully Editable) */}
-            {isGlobal && (
+            {isGlobal && showUsdRate && (
               <div className="glass-card px-3 py-1.5 rounded-xl border border-carbon-700 flex items-center gap-2 text-xs shadow-sm">
                 <span className="text-slate-400 font-medium whitespace-nowrap">1 USD ($) =</span>
                 <div className="flex items-center gap-1 font-mono font-bold text-amber-400">
                   <span className="text-[11px] text-slate-400">LKR</span>
                   <input
                     type="number"
+                    disabled={dataStale}
                     value={rateInput}
                     step="any"
                     min="1"
@@ -171,6 +173,7 @@ export function Navbar({
                 </div>
                 {isEditingRate ? (
                   <button
+                    disabled={dataStale}
                     onClick={handleCommitRate}
                     title="Save USD Rate"
                     className="px-2 py-0.5 rounded bg-amber-500 text-carbon-950 font-bold hover:bg-amber-400 transition text-[10px]"
@@ -179,6 +182,7 @@ export function Navbar({
                   </button>
                 ) : (
                   <button 
+                    disabled={dataStale}
                     onClick={onRecalculateStock} 
                     title="Recalculate Stock Cost Valuation"
                     className="p-1 text-slate-400 hover:text-amber-400 transition"

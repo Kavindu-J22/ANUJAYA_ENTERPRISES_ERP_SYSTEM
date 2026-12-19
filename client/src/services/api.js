@@ -333,6 +333,7 @@ export const api = {
   async deleteLocalMachine(id) { return req(`${API_BASE}/local/machines/${id}`, { method: 'DELETE' }); },
 
   // Local: Customers
+  async getLocalRentalLedger() { return ensureObject(await req(`${API_BASE}/local/rental-ledger`)); },
   async getLocalCustomers() { return ensureArray(await req(`${API_BASE}/local/customers`)); },
   async addLocalCustomer(data) { return req(`${API_BASE}/local/customers`, { method: 'POST', headers: J, body: JSON.stringify(data) }); },
   async updateLocalCustomer(id, data) { return req(`${API_BASE}/local/customers/${id}`, { method: 'PUT', headers: J, body: JSON.stringify(data) }); },
