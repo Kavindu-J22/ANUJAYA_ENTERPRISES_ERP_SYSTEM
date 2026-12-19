@@ -223,6 +223,44 @@ test('an unavailable database exposes health, fails readiness and rejects busine
   }
 });
 
+test('indexed Local Machines allocation preserves legacy matching and serial counts', () => {
+  const { allocations } = require('../services/localInventory');
+  const machines = [
+    { id: 'linked', machineCode: 'Dupe', brand: '', model: 'Solo' },
+    { id: 'second', machineCode: ' DUPE ', brand: 'Smith', model: 'Common' },
+    { id: 'legacy', machineCode: 'Leg  01', brand: 'North', model: 'Common' },
+    { id: 'collision', machineCode: 'Another', brand: 'West', model: 'North Common' }
+  ];
+  const active = { status: 'Active', serialNumber: ' SERIAL-1 ' };
+  const customers = [{ rentals: [
+    { ...active, yardMachineId: 'linked', machineCode: 'Dupe' },
+    { ...active, yardMachineId: 'missing', machineCode: 'Leg 01' },
+    { ...active, yardMachineId: 'LINKED', model: 'Solo' },
+    { ...active, machineCode: ' leg 01 ', model: 'Solo' },
+    { ...active, machineCode: 'unknown', model: 'Solo' },
+    { ...active, machineCode: 'dupe', model: 'Solo' },
+    { ...active, model: 'Solo' },
+    { ...active, model: 'Common' },
+    { ...active, model: 'North Common' },
+    { ...active, model: 'Smith Common' },
+    { ...active, status: 'Returned', yardMachineId: 'linked' },
+    { ...active, inventorySource: 'EXTERNAL', yardMachineId: 'linked' },
+    { ...active, partnerId: 'partner', yardMachineId: 'linked' }
+  ] }];
+  const indexed = allocations(customers, machines, { indexMachines: true });
+  assert.deepEqual(indexed, allocations(customers, machines));
+  assert.deepEqual(Object.fromEntries(indexed.counts), { linked: 2, legacy: 1, second: 1 });
+  assert.equal(indexed.serials.get('serial-1'), 12);
+
+  const largeFleet = Array.from({ length: 1000 }, (_, id) => ({ id, machineCode: `fleet ${id}` }));
+  const largeHistory = Array.from({ length: 8000 }, (_, i) => ({
+    status: 'Active', machineCode: ` FLEET  ${i % largeFleet.length} `
+  }));
+  const largeCounts = allocations([{ rentals: largeHistory }], largeFleet, { indexMachines: true }).counts;
+  assert.equal(largeCounts.size, largeFleet.length);
+  assert.ok([...largeCounts.values()].every(count => count === 8));
+});
+
 test('authoritative refreshes share a flight, wait for sibling reads, and retry only temporary failures', async () => {
   const { createSnapshotRefresh, readSnapshot, withSnapshotRetry } =
     await import('../../client/src/services/snapshotRefresh.js');

@@ -8,19 +8,43 @@ class LocalInventoryRecordError extends Error {
   name = 'LocalInventoryRecordError';
 }
 
-function resolveYardMachine(rental, machines) {
+function resolveYardMachine(rental, machines, index) {
   if (rental.isPartnerMachine || rental.partnerId || rental.inventorySource === 'EXTERNAL') return null;
-  if (rental.yardMachineId) return machines.find(machine => machine.id === rental.yardMachineId) ?? null;
+  if (rental.yardMachineId) {
+    return (index ? index.ids.get(rental.yardMachineId)
+      : machines.find(machine => machine.id === rental.yardMachineId)) ?? null;
+  }
 
   const code = normalize(rental.machineCode);
   const model = normalize(rental.model);
+  if (index) return (code ? index.codes.get(code) : index.models.get(model)) ?? null;
   const candidates = machines.filter(machine => code
     ? normalize(machine.machineCode) === code
     : model && [normalize(machine.model), normalize(`${machine.brand} ${machine.model}`)].includes(model));
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-function allocations(customers, machines) {
+function indexYardMachines(machines) {
+  const ids = new Map();
+  const codes = new Map();
+  const models = new Map();
+  // Legacy keys only resolve when exactly one machine matches.
+  const addUnique = (map, key, machine) => {
+    if (key) map.set(key, map.has(key) ? null : machine);
+  };
+  for (const machine of machines) {
+    if (!ids.has(machine.id)) ids.set(machine.id, machine);
+    addUnique(codes, normalize(machine.machineCode), machine);
+    const model = normalize(machine.model);
+    const brandedModel = normalize(`${machine.brand} ${machine.model}`);
+    addUnique(models, model, machine);
+    if (brandedModel !== model) addUnique(models, brandedModel, machine);
+  }
+  return { ids, codes, models };
+}
+
+function allocations(customers, machines, { indexMachines = false } = {}) {
+  const index = indexMachines ? indexYardMachines(machines) : undefined;
   const counts = new Map();
   const serials = new Map();
   for (const customer of customers) {
@@ -31,7 +55,7 @@ function allocations(customers, machines) {
     for (const rental of rentals) {
       if (rental == null) throw new LocalInventoryRecordError('Invalid stored rental.');
       if (rental.status !== 'Active') continue;
-      const machine = resolveYardMachine(rental, machines);
+      const machine = resolveYardMachine(rental, machines, index);
       if (machine) counts.set(machine.id, (counts.get(machine.id) || 0) + 1);
       const serial = normalize(rental.serialNumber);
       // Imported inventory sometimes uses a placeholder instead of a physical serial.
