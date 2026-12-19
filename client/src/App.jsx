@@ -128,8 +128,9 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   const [dbStatus, setDbStatus] = useState(null);
   const [loading, setLoading] = useState(false);
   const [dataStale, setDataStale] = useState(true);
-  const [hasSnapshot, setHasSnapshot] = useState(false);
-  const [snapshotError, setSnapshotError] = useState('');
+  const [readiness, setReadiness] = useState(null);
+  const [snapshotErrors, setSnapshotErrors] = useState({});
+  const [documentConfig, setDocumentConfig] = useState(null);
   const [scheduleSnapshot] = useState(createSnapshotRefresh);
   const fetchSequence = useRef(0);
 
@@ -250,133 +251,125 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   // All 10 Documents Modal State
   const [localDocModalData, setLocalDocModalData] = useState(null);
 
-  // Role-aware Data Fetch (only fetches authorized endpoints after authentication)
-  const refreshSnapshot = useCallback(async () => {
+  const refreshSnapshot = useCallback(async (onlyModule) => {
     const sequence = ++fetchSequence.current;
     const token = api.getAuthToken();
     const mutationVersion = api.getMutationVersion();
-    const isCurrent = () => sequence === fetchSequence.current && token === api.getAuthToken() &&
-      mutationVersion === api.getMutationVersion();
-    const markFailed = error => {
-      if (sequence !== fetchSequence.current || token !== api.getAuthToken()) return;
+    const sameSession = () => sequence === fetchSequence.current && token === api.getAuthToken();
+    const isCurrent = () => sameSession() && mutationVersion === api.getMutationVersion();
+    const canPublish = () => isCurrent() && !api.hasPendingMutations();
+    const markFailed = (module, error) => {
+      if (!sameSession()) return;
       api.setReadOnly(true);
       setDataStale(true);
-      setSnapshotError(error.message);
+      setSnapshotErrors(previous => ({ ...previous, [module]: error.message }));
     };
-    const globalReads = [
-      ['/global/inventory', api.getGlobalInventory],
-      ['/global/machine-ownership-rules', api.getMachineOwnershipRules],
-      ['/global/disbursements', api.getGlobalDisbursements],
-      ['/global/config', api.getGlobalConfig],
-      ['/global/clients', api.getGlobalClients]
-    ];
-    const loadSnapshot = async () => {
-      const statusRes = await api.getSystemStatus();
-      if (!isCurrent()) return;
-      if (statusRes.success) setDbStatus(statusRes.data);
-      if (!statusRes.success || !statusRes.data?.db?.connected) {
-        throw snapshotFailure(statusRes.success ? { ...statusRes, status: 503 } : statusRes, '/system/status');
-      }
+    const setReady = values => setReadiness(previous => ({
+      ...(previous?.token === token ? previous : { token }), ...values
+    }));
+    const refreshModule = (module, load) => withSnapshotRetry(async () => {
+      const result = await load(error => markFailed(module, error));
+      if (!canPublish()) return undefined;
+      if (result) setSnapshotErrors(previous => ({ ...previous, [module]: null }));
+      return result;
+    }, isCurrent, error => markFailed(module, error));
 
-      if (!currentUser || !token) {
-        return;
-      }
-
-      const sessionRes = await api.verifySession();
-      if (!isCurrent()) return;
-      if (!sessionRes.success || !sessionRes.user) throw snapshotFailure(sessionRes, '/auth/session');
-      const verifiedRole = sessionRes.user.role;
-      if (!['ADMIN', 'PARTNER'].includes(verifiedRole)) throw new Error('An ERP administrator or partner session is required.');
-
-      if (verifiedRole === 'ADMIN') {
-        const [
-          inventory,
-          gOwnershipRes,
-          gDisburseRes,
-          gConfigRes,
-          gClientsRes,
-          lMachinesRes,
-          lCustRes,
-          lPayRes,
-          lPartRes,
-          lExpRes,
-          lConfigRes,
-          alertsRes,
-          logsRes,
-          expensesRes
-        ] = await readSnapshot([
-          ...globalReads,
-          ['/local/machines', api.getLocalMachines],
-          ['/local/customers', api.getLocalCustomers],
-          ['/local/payments', api.getLocalPayments],
-          ['/local/partners', api.getLocalPartners],
-          ['/local/expenses', api.getLocalExpenses],
-          ['/local/config', api.getLocalConfig],
-          ['/alerts/overview', api.getAlertsOverview],
-          ['/alerts/logs', api.getAlertLogs],
-          ['/global/china-operational-expenses', api.getChinaOperationalExpenses]
-        ], markFailed);
-
-        if (!isCurrent() || api.hasPendingMutations()) return;
-        if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
-          throw snapshotFailure(inventory, '/global/inventory');
-        }
-        setChinaExpenses(expensesRes.data);
-        setPartnerExpenseTotals(null);
-        setGlobalMachines(inventory.data.machines);
-        if (gOwnershipRes && gOwnershipRes.success) setMachineOwnershipRules(gOwnershipRes.data);
-        setGlobalSales(inventory.data.sales);
-        if (gDisburseRes.success) setGlobalDisbursements(gDisburseRes.data);
-        if (gConfigRes.success) setGlobalConfig(gConfigRes.data);
-        if (gClientsRes && gClientsRes.success) setGlobalClients(gClientsRes.data);
-        if (lMachinesRes.success) setLocalMachines(lMachinesRes.data);
-        if (lCustRes.success) setLocalCustomers(lCustRes.data);
-        if (lPayRes.success) setLocalPayments(lPayRes.data);
-        if (lPartRes.success) setLocalPartners(lPartRes.data);
-        if (lExpRes.success) setLocalExpenses(lExpRes.data);
-        if (lConfigRes.success) {
-          const cfg = lConfigRes.data || {};
-          setLocalConfig({
-            ...cfg,
-            companyInfo: cfg.companyInfo || cfg.company,
-            bankInfo: cfg.bankInfo || cfg.bank
-          });
-        }
-        if (alertsRes.success) setAlertsData(alertsRes.data);
-        if (logsRes.success) setAlertLogs(logsRes.data);
-      } else {
-        // PARTNER role: strictly fetch only authorized Global Enterprises endpoints
-        const [
-          inventory,
-          gOwnershipRes,
-          gDisburseRes,
-          gConfigRes,
-          gClientsRes
-        ] = await readSnapshot(globalReads, markFailed);
-
-        if (!isCurrent() || api.hasPendingMutations()) return;
-        if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
-          throw snapshotFailure(inventory, '/global/inventory');
-        }
-        setChinaExpenses([]);
-        setPartnerExpenseTotals(inventory.data.expenseTotals || null);
-        setGlobalMachines(inventory.data.machines);
-        if (gOwnershipRes && gOwnershipRes.success) setMachineOwnershipRules(gOwnershipRes.data);
-        setGlobalSales(inventory.data.sales);
-        if (gDisburseRes.success) setGlobalDisbursements(gDisburseRes.data);
-        if (gConfigRes.success) setGlobalConfig(gConfigRes.data);
-        if (gClientsRes && gClientsRes.success) setGlobalClients(gClientsRes.data);
-      }
-      if (isCurrent()) {
-        api.setReadOnly(false);
-        setHasSnapshot(true);
-        setDataStale(false);
-        setSnapshotError('');
-      }
-    };
     setLoading(true);
     try {
-      await withSnapshotRetry(loadSnapshot, isCurrent, markFailed);
+      const role = await refreshModule('Connection', async () => {
+        const status = await api.getSystemStatus();
+        if (!isCurrent()) return;
+        if (status.success) setDbStatus(status.data);
+        if (!status.success || !status.data?.db?.connected) {
+          throw snapshotFailure(status.success ? { ...status, status: 503 } : status, '/system/status');
+        }
+        if (!currentUser || !token) return;
+        const session = await api.verifySession();
+        if (!canPublish()) return;
+        if (!session.success || !['ADMIN', 'PARTNER'].includes(session.user?.role)) {
+          throw snapshotFailure(session, '/auth/session');
+        }
+        setReady({ role: session.user.role });
+        return session.user.role;
+      });
+      if (!role || !canPublish()) return;
+      const admin = role === 'ADMIN';
+
+      const config = admin && onlyModule !== 'Global China ERP' && refreshModule('Company configuration', async onFailure => {
+        const [response] = await readSnapshot([['/local/config', api.getLocalConfig]], onFailure);
+        if (!canPublish()) return;
+        const data = response.data;
+        const normalized = {
+          ...data,
+          companyInfo: data.companyInfo || data.company,
+          bankInfo: data.bankInfo || data.bank
+        };
+        setDocumentConfig(normalized);
+        setReady({ config: true });
+        return normalized;
+      });
+
+      const global = (!onlyModule || onlyModule === 'Global China ERP') && refreshModule('Global China ERP', async onFailure => {
+        const requests = [
+          ['/global/inventory', api.getGlobalInventory],
+          ['/global/machine-ownership-rules', api.getMachineOwnershipRules],
+          ['/global/disbursements', api.getGlobalDisbursements],
+          ['/global/config', api.getGlobalConfig],
+          ['/global/clients', api.getGlobalClients]
+        ];
+        if (admin) requests.push(['/global/china-operational-expenses', api.getChinaOperationalExpenses]);
+        const [inventory, ownership, disbursements, settings, clients, expenses] = await readSnapshot(requests, onFailure);
+        if (!canPublish()) return;
+        if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
+          throw snapshotFailure(inventory, '/global/inventory');
+        }
+        setChinaExpenses(admin ? expenses.data : []);
+        setPartnerExpenseTotals(admin ? null : inventory.data.expenseTotals || null);
+        setGlobalMachines(inventory.data.machines);
+        setGlobalSales(inventory.data.sales);
+        setMachineOwnershipRules(ownership.data);
+        setGlobalDisbursements(disbursements.data);
+        setGlobalConfig(settings.data);
+        setGlobalClients(clients.data);
+        setReady({ global: true });
+        return true;
+      });
+
+      const local = admin && (!onlyModule || onlyModule === 'Local Rental ERP') && refreshModule('Local Rental ERP', async onFailure => {
+        const [machines] = await readSnapshot([['/local/machines', api.getLocalMachines]], onFailure);
+        if (!canPublish()) return;
+        const settings = await config;
+        if (!settings || !canPublish()) return;
+        // Start the full-history query after the fleet transaction has released its session.
+        const [ledger, partners, expenses, logs] = await readSnapshot([
+          ['/local/rental-ledger', api.getLocalRentalLedger],
+          ['/local/partners', api.getLocalPartners],
+          ['/local/expenses', api.getLocalExpenses],
+          ['/alerts/logs', api.getAlertLogs]
+        ], onFailure);
+        if (!canPublish()) return;
+        const { customers, payments, alerts } = ledger.data;
+        if (!Array.isArray(customers) || !Array.isArray(payments) || !Array.isArray(alerts?.activeAlerts) ||
+            !Array.isArray(alerts?.allTracked) || !alerts.counts) {
+          throw snapshotFailure(ledger, '/local/rental-ledger');
+        }
+        setLocalMachines(machines.data);
+        setLocalCustomers(customers);
+        setLocalPayments(payments);
+        setLocalPartners(partners.data);
+        setLocalExpenses(expenses.data);
+        setLocalConfig(settings);
+        setAlertsData(alerts);
+        setAlertLogs(logs.data);
+        setReady({ local: true });
+        return true;
+      });
+
+      const [globalReady, localReady] = await Promise.all([global, local, config]);
+      if (canPublish() && globalReady && (!admin || localReady)) {
+        api.setReadOnly(false);
+        setDataStale(false);
+      }
     } finally {
       if (sequence === fetchSequence.current) setLoading(false);
     }
@@ -384,12 +377,15 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
 
   const fetchAllData = useCallback(() => scheduleSnapshot(refreshSnapshot, api.getMutationVersion()),
     [refreshSnapshot, scheduleSnapshot]);
+  const retryModule = module => module === 'Connection' ? fetchAllData()
+    : scheduleSnapshot(() => refreshSnapshot(module), api.getMutationVersion(), true);
 
   useEffect(() => {
     api.setReadOnly(true);
-    setHasSnapshot(false);
+    setReadiness(null);
     setDataStale(true);
-    setSnapshotError('');
+    setSnapshotErrors({});
+    setDocumentConfig(null);
     api.setUnavailableHandler(() => setDataStale(true));
     let stopped = false;
     let timer;
@@ -548,7 +544,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
 
   const handleCompanySettingsUpdated = (updatedData) => {
     if (!updatedData) return;
-    setLocalConfig(prev => ({
+    const updateConfig = prev => ({
       ...prev,
       ...(updatedData.localConfig || {}),
       company: updatedData.company || prev.company,
@@ -556,7 +552,9 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       bank: updatedData.bank || prev.bank,
       bankInfo: updatedData.bank || prev.bankInfo,
       alertSettings: updatedData.alertSettings || prev.alertSettings
-    }));
+    });
+    setLocalConfig(updateConfig);
+    setDocumentConfig(prev => prev && updateConfig(prev));
     if (updatedData.globalConfig?.usdRate !== undefined) {
       setGlobalConfig(prev => ({ ...prev, usdRate: updatedData.globalConfig.usdRate }));
     }
@@ -571,7 +569,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       setGlobalTaxInvoiceData({ sale, machine: globalMachines.find(machine => machine.id === sale.machineId) });
       return;
     }
-    if (currentUser?.role !== 'ADMIN') return;
+    if (currentUser?.role !== 'ADMIN' || !documentConfig) return;
     const token = api.getAuthToken();
     const response = await api.getChinaOrderInvoice(sale.sourceOrderId);
     if (request !== invoiceSequence.current || token !== api.getAuthToken()) return;
@@ -1650,6 +1648,15 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   }
 
   const isGlobal = currentPath === 'global';
+  const verified = readiness?.token === api.getAuthToken() ? readiness : null;
+  const globalReady = verified?.global;
+  const localReady = verified?.local;
+  const sparePartsView = !isGlobal && activeLocalTab === 'spare_parts' &&
+    currentUser?.role === 'ADMIN' && verified?.role === 'ADMIN';
+  const needsCompanyConfig = activeGlobalTab === 'china_import' || activeGlobalTab === 'company_settings';
+  const viewReady = isGlobal ? globalReady && (!needsCompanyConfig || verified?.config)
+    : localReady && (activeLocalTab !== 'company_settings' || globalReady);
+  const moduleName = isGlobal ? 'Global China ERP' : 'Local Rental ERP';
 
   return (
     <div className="min-h-screen bg-carbon-950 text-slate-100 flex flex-col font-sans selection:bg-sky-500 selection:text-white">
@@ -1665,6 +1672,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         currentLang={currentLang}
         onToggleLang={() => setCurrentLang(l => l === 'en' ? 'si' : 'en')}
         usdRate={globalConfig.usdRate || 330}
+        showUsdRate={Boolean(globalReady)}
         onUsdRateChange={handleUsdRateChange}
         dbStatus={dbStatus}
         dataStale={dataStale}
@@ -1730,7 +1738,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
                       <span>Fleet Warehouse</span>
                     </div>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-carbon-800 border border-carbon-700 text-emerald-300 font-bold">
-                      {globalMachines.length}
+                      {globalReady ? globalMachines.length : '—'}
                     </span>
                   </button>
 
@@ -1852,7 +1860,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
                       <span>Kosgama Fleet</span>
                     </div>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-carbon-800 border border-carbon-700 text-teal-300 font-bold">
-                      {localMachines.length}
+                      {localReady ? localMachines.length : '—'}
                     </span>
                   </button>
 
@@ -1875,7 +1883,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
                       <span> Clients & Fleet Directory</span>
                     </div>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-carbon-800 border border-carbon-700 text-sky-300 font-bold">
-                      {localCustomers.length}
+                      {localReady ? localCustomers.length : '—'}
                     </span>
                   </button>
 
@@ -1979,7 +1987,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
             </nav>
 
             {/* Quick Live Snapshot Widget in Sidebar */}
-            <div className="p-3.5 rounded-2xl bg-carbon-950/80 border border-carbon-800/80 space-y-2 font-mono text-xs">
+            {(isGlobal ? globalReady : localReady) && <div className="p-3.5 rounded-2xl bg-carbon-950/80 border border-carbon-800/80 space-y-2 font-mono text-xs">
               <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-bold">
                 {isGlobal ? 'Consortium Quick Status' : 'Yard Active Month'}
               </span>
@@ -2010,7 +2018,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
                   </div>
                 </>
               )}
-            </div>
+            </div>}
           </div>
 
           {/* Sidebar Footer */}
@@ -2024,15 +2032,22 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6 overflow-y-auto">
           {dataStale && (
             <div role="status" className="rounded-xl border border-amber-700 bg-amber-950 p-3 text-sm text-amber-100">
-              {hasSnapshot ? 'Cached data may be stale. Changes are disabled until the ERP reconnects and refreshes.'
-                : 'Waiting for an authoritative ERP snapshot.'}
+              {viewReady || sparePartsView ? 'Cached data may be stale. Changes are disabled until the ERP reconnects and refreshes.'
+                : `${loading ? 'Loading' : 'Waiting for'} ${moduleName} data.`}
               <button type="button" disabled={loading} onClick={fetchAllData} className="ml-3 underline">
                 {loading ? 'Refreshing...' : 'Retry now'}
               </button>
-              {snapshotError && <p className="mt-1">{snapshotError}</p>}
+              {Object.entries(snapshotErrors).filter(([, message]) => message).map(([module, message]) => (
+                <p key={module} className="mt-1">{module} · {message}{module !== 'Connection' && (
+                  <button type="button" disabled={loading} onClick={() => retryModule(module)} className="ml-3 underline">
+                    Retry {module}
+                  </button>
+                )}</p>
+              ))}
             </div>
           )}
-          {hasSnapshot && (isGlobal ? (
+          {sparePartsView && <SparePartsAdmin dataStale={dataStale} />}
+          {viewReady && !sparePartsView && (isGlobal ? (
             // ================= GLOBAL PATH VIEWS =================
             <div>
               {activeGlobalTab === 'dashboard' && currentUser?.role === 'ADMIN' &&
@@ -2137,7 +2152,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
                   sales={globalSales}
                   clients={globalClients}
                   rate={globalConfig.usdRate || 330}
-                  company={localConfig}
+                  company={documentConfig}
                   expenses={chinaExpenses}
                   initialOrderId={linkedOrderId}
                   onOrderViewed={clearLinkedOrder}
@@ -2147,7 +2162,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
               {activeGlobalTab === 'company_settings' && currentUser?.role === 'ADMIN' && (
                 <CompanySettings
                   currentUser={currentUser}
-                  localConfig={localConfig}
+                  localConfig={documentConfig}
                   globalConfig={globalConfig}
                   onSettingsUpdated={handleCompanySettingsUpdated}
                   onPasswordChanged={handlePasswordChanged}
@@ -2394,8 +2409,6 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
                 />
               )}
 
-              {activeLocalTab === 'spare_parts' && currentUser?.role === 'ADMIN' && <SparePartsAdmin dataStale={dataStale} />}
-
               {activeLocalTab === 'company_settings' && currentUser?.role === 'ADMIN' && (
                 <CompanySettings
                   showSpareAccounts
@@ -2467,7 +2480,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       />
 
       {chinaInvoice && currentUser?.role === 'ADMIN' &&
-        <ChinaOrderInvoice order={chinaInvoice} company={localConfig} onClose={() => setChinaInvoice(null)} />}
+        <ChinaOrderInvoice order={chinaInvoice} company={documentConfig} onClose={() => setChinaInvoice(null)} />}
       {globalTaxInvoiceData && (
         <GlobalTaxInvoiceModal
           sale={globalTaxInvoiceData.sale}

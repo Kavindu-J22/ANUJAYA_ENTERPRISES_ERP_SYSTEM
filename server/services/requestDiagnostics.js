@@ -47,6 +47,16 @@ function beginRequest(req, res, next) {
   };
   res.set('X-Request-Id', requestId);
   if (req.method === 'GET' && req.path === '/local/machines') {
+    res.on('finish', () => {
+      if (res.statusCode !== 200) return;
+      trace.stage('response.finish');
+      console.info(JSON.stringify({
+        event: 'api.local_machines_snapshot',
+        requestId,
+        durationMs: round(performance.now() - started),
+        timingsMs
+      }));
+    });
     res.on('close', () => {
       if (res.writableFinished) return;
       console.warn(JSON.stringify({

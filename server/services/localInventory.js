@@ -67,11 +67,52 @@ function allocations(customers, machines, { indexMachines = false } = {}) {
   return { counts, serials };
 }
 
+function findYardMachines(session) {
+  return LocalMachine.find().sort({ id: 1 }).session(session || null).lean();
+}
+
 async function loadYard(session, trace) {
   trace?.stage('LocalMachine.find');
-  const machines = await LocalMachine.find().sort({ id: 1 }).session(session || null).lean();
+  const machines = await findYardMachines(session);
   trace?.stage('LocalCustomer.find');
   const customers = await LocalCustomer.find().select('id rentals').session(session || null).lean();
+  return { machines, customers };
+}
+
+function yardAllocationCustomers(session) {
+  const nullRental = { $in: [{ $type: '$$rental' }, ['null', 'undefined']] };
+  const allocationFields = Object.fromEntries([
+    'status', 'yardMachineId', 'machineCode', 'model', 'inventorySource',
+    'isPartnerMachine', 'partnerId', 'serialNumber'
+  ].map(field => [field, `$$rental.${field}`]));
+  return LocalCustomer.aggregate([
+    { $project: {
+      _id: 0,
+      id: 1,
+      rentals: { $cond: [
+        { $isArray: '$rentals' },
+        { $map: {
+          input: { $filter: {
+            input: '$rentals',
+            as: 'rental',
+            cond: { $or: [{ $eq: ['$$rental.status', 'Active'] }, nullRental] }
+          } },
+          as: 'rental',
+          in: { $cond: [nullRental, null, allocationFields] }
+        } },
+        // Preserve malformed lists so allocations() still reports them.
+        '$rentals'
+      ] }
+    } },
+    { $match: { rentals: { $exists: true, $ne: [] } } }
+  ]).collation({ locale: 'simple' }).session(session || null);
+}
+
+async function loadYardSnapshot(session, trace) {
+  trace?.stage('LocalMachine.find');
+  const machines = await findYardMachines(session);
+  trace?.stage('LocalCustomer.aggregate');
+  const customers = await yardAllocationCustomers(session);
   return { machines, customers };
 }
 
@@ -152,4 +193,5 @@ async function auditAllocationChanges(before, machines, customerId, previous, ne
   }
 }
 
-module.exports = { resolveYardMachine, allocations, loadYard, validateAllocations, prepareRentals, auditAllocationChanges };
+module.exports = { resolveYardMachine, allocations, loadYard, loadYardSnapshot, yardAllocationCustomers,
+  validateAllocations, prepareRentals, auditAllocationChanges };

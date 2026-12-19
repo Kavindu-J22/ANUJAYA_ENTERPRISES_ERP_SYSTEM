@@ -29,7 +29,12 @@ export function SparePartsAdmin({ dataStale }) {
   const readOnly = dataStale || !inventory.data || Boolean(inventory.error);
   return <div className="space-y-4">
     <Tabs tabs={[[ 'inventory', 'Inventory'], ['sales', 'Sales history'], ['report', 'Yard financial reports']]} active={tab} select={setTab} />
-    {tab === 'inventory' && <SpareInventory admin products={inventory.data || []} readOnly={readOnly} loading={inventory.loading} error={inventory.error} refresh={refresh} />}
+    {tab === 'inventory' && (Array.isArray(inventory.data)
+      ? <SpareInventory admin products={inventory.data} readOnly={readOnly} loading={inventory.loading} error={inventory.error} refresh={refresh} />
+      : <div role="status">
+        {inventory.error || 'Loading Spare Parts Inventory…'}
+        {inventory.error && <button className={button + ' ml-2'} onClick={refresh}>Retry inventory</button>}
+      </div>)}
     {tab === 'sales' && <SpareSales admin readOnly={readOnly} version={version} refresh={refresh} />}
     {tab === 'report' && <SpareReports admin version={version} />}
   </div>;
@@ -48,7 +53,8 @@ function Terminal({ unavailable, setUnavailable }) {
     if (inventory.data && !inventory.error) setUnavailable(false);
   }, [inventory.data, inventory.error, setUnavailable]);
   useEffect(() => { spareApi.setReadOnly(readOnly); }, [readOnly]);
-  const products = inventory.data || [];
+  const inventoryReady = Array.isArray(inventory.data);
+  const products = inventoryReady ? inventory.data : [];
   const tabs = [['dashboard', 'Dashboard'], ['pos', 'Cashier POS'], ['inventory', 'Spare Parts Inventory'],
     ['sales', 'Sales History'], ['reports', 'Monthly Reports'], ['profit', 'Profit & Maintenance']];
   return <main className="mx-auto w-full max-w-screen-2xl space-y-5 p-4 sm:p-6">
@@ -57,21 +63,21 @@ function Terminal({ unavailable, setUnavailable }) {
       Inventory is temporarily read-only. {inventory.error}
       <button className={button + ' ml-2'} onClick={refresh}>Retry refresh</button>
     </div>}
-    {inventory.loading && <p role="status">Loading yard data…</p>}
+    {inventory.loading && ['dashboard', 'inventory', 'pos'].includes(tab) && <p role="status">Loading Spare Parts Inventory…</p>}
     {tab === 'dashboard' && <>
       <div className="glass-card flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-carbon-700 p-5">
         <div><h2 className="flex items-center gap-2 text-xl font-bold"><Package size={21} /> Yard dashboard</h2>
           <p className="mt-1 text-sm text-slate-400">Current stock and this month’s spare parts activity</p></div>
         <button className={button} onClick={() => setTab('pos')}><ShoppingCart className="mr-1 inline h-4 w-4" /> Open POS</button>
       </div>
-      <Metrics values={[[ 'Active products', products.filter(row => !row.archived).length],
+      {inventoryReady && <Metrics values={[[ 'Active products', products.filter(row => !row.archived).length],
         ['Available units', products.reduce((sum, row) => sum + (row.archived ? 0 : row.quantity), 0)],
         ['Low stock', products.filter(row => !row.archived && row.quantity > 0 && row.quantity <= row.reorderLevel).length],
-        ['Out of stock', products.filter(row => !row.archived && row.quantity === 0).length]]} />
+        ['Out of stock', products.filter(row => !row.archived && row.quantity === 0).length]]} />}
       <SpareReports version={version} heading="Yard financial summary" />
     </>}
-    {tab === 'inventory' && <SpareInventory products={products} loading={inventory.loading} error={inventory.error} refresh={refresh} readOnly />}
-    <div hidden={tab !== 'pos'}><SparePOS active={tab === 'pos'} products={products} readOnly={readOnly} refresh={refresh} /></div>
+    {tab === 'inventory' && inventoryReady && <SpareInventory products={products} loading={inventory.loading} error={inventory.error} refresh={refresh} readOnly />}
+    {inventoryReady && <div hidden={tab !== 'pos'}><SparePOS active={tab === 'pos'} products={products} readOnly={readOnly} refresh={refresh} /></div>}
     {tab === 'sales' && <SpareSales version={version} refresh={refresh} readOnly={readOnly} />}
     {tab === 'reports' && <SpareReports version={version} heading="Monthly Sales Reports" />}
     {tab === 'profit' && <SpareReports version={version} />}

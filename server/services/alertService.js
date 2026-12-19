@@ -151,13 +151,20 @@ function computeCustomerAlertDetails(customer, localConfig, payments) {
   };
 }
 
-async function getAlertsOverview() {
+async function getLocalRentalLedger() {
   const [customers, payments, localConfig] = await Promise.all([
     store.getLocalCustomers(),
     store.getLocalPayments(),
     store.getLocalConfig()
   ]);
+  return { customers, payments, alerts: buildAlertsOverview(customers, payments, localConfig) };
+}
 
+async function getAlertsOverview() {
+  return (await getLocalRentalLedger()).alerts;
+}
+
+function buildAlertsOverview(customers, payments, localConfig) {
   const allAlertStatuses = [];
   const activeAlerts = [];
 
@@ -263,6 +270,7 @@ async function triggerBatchAlerts() {
 }
 
 module.exports = {
+  getLocalRentalLedger,
   getAlertsOverview,
   triggerAlertEmailForCustomer,
   triggerBatchAlerts,
