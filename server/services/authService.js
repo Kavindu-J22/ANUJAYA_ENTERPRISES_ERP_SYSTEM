@@ -1,4 +1,5 @@
-const { isDatabaseError, databaseUnavailable } = require('../config/db');
+const { databaseUnavailable } = require('../config/db');
+const { respondError } = require('./requestDiagnostics');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
@@ -46,8 +47,11 @@ function validatePasswordPolicy(password) {
   return { valid: true };
 }
 
-async function getAdminAuthRecord() {
-  if (!isDbReady()) return null;
+async function getAdminAuthRecord({ required = false } = {}) {
+  if (!isDbReady()) {
+    if (required) throw databaseUnavailable();
+    return null;
+  }
   return AdminAuth.findOne({ key: 'admin_auth' }).lean();
 }
 
@@ -326,14 +330,17 @@ function extractBearerToken(req) {
 }
 
 async function requireAuth(req, res, next) {
+  const trace = res.locals.diagnostics;
   try {
+    trace?.stage('auth.token');
     const token = extractBearerToken(req);
     if (!token) {
       return res.status(401).json({ success: false, message: 'Authentication required.' });
     }
 
-    const dbReady = isDbReady();
-    const adminAuth = dbReady ? await getAdminAuthRecord() : null;
+    trace?.stage('auth.AdminAuth.findOne');
+    const adminAuth = await getAdminAuthRecord({ required: true });
+    trace?.stage('auth.verify');
     const secret = resolveSigningSecret(adminAuth);
     const payload = verifyTokenSignature(token, secret);
 
@@ -342,12 +349,6 @@ async function requireAuth(req, res, next) {
     }
 
     if (payload.role === 'ADMIN') {
-      if (!dbReady) {
-        return res.status(503).json({
-          success: false,
-          message: 'Authentication database is currently unavailable. Please try again shortly.'
-        });
-      }
       if (!adminAuth || Number(payload.tv) !== Number(adminAuth.tokenVersion)) {
         return res.status(401).json({
           success: false,
@@ -367,10 +368,10 @@ async function requireAuth(req, res, next) {
       path: payload.path || (payload.role === 'PARTNER' ? 'global' : 'global'),
       title: payload.title || payload.role
     };
+    trace?.stage('route.handler');
     return next();
   } catch (err) {
-    if (isDatabaseError(err)) return res.status(503).json({ success: false, message: databaseUnavailable().message });
-    return res.status(401).json({ success: false, message: SESSION_IDLE_OR_INVALID_MSG });
+    return respondError(res, err);
   }
 }
 

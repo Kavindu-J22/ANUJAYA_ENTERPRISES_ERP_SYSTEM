@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 
 import { api, spareApi } from './services/api';
+import { createSnapshotRefresh, readSnapshot, snapshotFailure, withSnapshotRetry } from './services/snapshotRefresh';
 import { SparePartsAdmin, SparePartsPortal } from './components/spareParts/SparePartsPortal';
 import { Navbar } from './components/common/Navbar';
 import { LoginModal } from './components/common/LoginModal';
@@ -128,6 +129,8 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   const [loading, setLoading] = useState(false);
   const [dataStale, setDataStale] = useState(true);
   const [hasSnapshot, setHasSnapshot] = useState(false);
+  const [snapshotError, setSnapshotError] = useState('');
+  const [scheduleSnapshot] = useState(createSnapshotRefresh);
   const fetchSequence = useRef(0);
 
   // Toast Helper
@@ -248,21 +251,32 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   const [localDocModalData, setLocalDocModalData] = useState(null);
 
   // Role-aware Data Fetch (only fetches authorized endpoints after authentication)
-  const fetchAllData = useCallback(async () => {
+  const refreshSnapshot = useCallback(async () => {
     const sequence = ++fetchSequence.current;
     const token = api.getAuthToken();
     const mutationVersion = api.getMutationVersion();
     const isCurrent = () => sequence === fetchSequence.current && token === api.getAuthToken() &&
       mutationVersion === api.getMutationVersion();
-    const requireSnapshot = (...responses) => {
-      if (!responses.every(response => response?.success)) throw new Error('Some ERP records could not be refreshed.');
+    const markFailed = error => {
+      if (sequence !== fetchSequence.current || token !== api.getAuthToken()) return;
+      api.setReadOnly(true);
+      setDataStale(true);
+      setSnapshotError(error.message);
     };
-    try {
-      setLoading(true);
+    const globalReads = [
+      ['/global/inventory', api.getGlobalInventory],
+      ['/global/machine-ownership-rules', api.getMachineOwnershipRules],
+      ['/global/disbursements', api.getGlobalDisbursements],
+      ['/global/config', api.getGlobalConfig],
+      ['/global/clients', api.getGlobalClients]
+    ];
+    const loadSnapshot = async () => {
       const statusRes = await api.getSystemStatus();
       if (!isCurrent()) return;
       if (statusRes.success) setDbStatus(statusRes.data);
-      if (!statusRes.success || !statusRes.data?.db?.connected) throw new Error('Database is unavailable.');
+      if (!statusRes.success || !statusRes.data?.db?.connected) {
+        throw snapshotFailure(statusRes.success ? { ...statusRes, status: 503 } : statusRes, '/system/status');
+      }
 
       if (!currentUser || !token) {
         return;
@@ -270,7 +284,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
 
       const sessionRes = await api.verifySession();
       if (!isCurrent()) return;
-      if (!sessionRes.success || !sessionRes.user) throw new Error('Session verification unavailable.');
+      if (!sessionRes.success || !sessionRes.user) throw snapshotFailure(sessionRes, '/auth/session');
       const verifiedRole = sessionRes.user.role;
       if (!['ADMIN', 'PARTNER'].includes(verifiedRole)) throw new Error('An ERP administrator or partner session is required.');
 
@@ -290,28 +304,22 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
           alertsRes,
           logsRes,
           expensesRes
-        ] = await Promise.all([
-          api.getGlobalInventory(),
-          api.getMachineOwnershipRules(),
-          api.getGlobalDisbursements(),
-          api.getGlobalConfig(),
-          api.getGlobalClients(),
-          api.getLocalMachines(),
-          api.getLocalCustomers(),
-          api.getLocalPayments(),
-          api.getLocalPartners(),
-          api.getLocalExpenses(),
-          api.getLocalConfig(),
-          api.getAlertsOverview(),
-          api.getAlertLogs(),
-          api.getChinaOperationalExpenses()
-        ]);
+        ] = await readSnapshot([
+          ...globalReads,
+          ['/local/machines', api.getLocalMachines],
+          ['/local/customers', api.getLocalCustomers],
+          ['/local/payments', api.getLocalPayments],
+          ['/local/partners', api.getLocalPartners],
+          ['/local/expenses', api.getLocalExpenses],
+          ['/local/config', api.getLocalConfig],
+          ['/alerts/overview', api.getAlertsOverview],
+          ['/alerts/logs', api.getAlertLogs],
+          ['/global/china-operational-expenses', api.getChinaOperationalExpenses]
+        ], markFailed);
 
-        if (!isCurrent()) return;
-        requireSnapshot(inventory, gOwnershipRes, gDisburseRes, gConfigRes, gClientsRes,
-          lMachinesRes, lCustRes, lPayRes, lPartRes, lExpRes, lConfigRes, alertsRes, logsRes, expensesRes);
+        if (!isCurrent() || api.hasPendingMutations()) return;
         if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
-          throw new Error('Invalid inventory snapshot.');
+          throw snapshotFailure(inventory, '/global/inventory');
         }
         setChinaExpenses(expensesRes.data);
         setPartnerExpenseTotals(null);
@@ -344,18 +352,11 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
           gDisburseRes,
           gConfigRes,
           gClientsRes
-        ] = await Promise.all([
-          api.getGlobalInventory(),
-          api.getMachineOwnershipRules(),
-          api.getGlobalDisbursements(),
-          api.getGlobalConfig(),
-          api.getGlobalClients()
-        ]);
+        ] = await readSnapshot(globalReads, markFailed);
 
-        if (!isCurrent()) return;
-        requireSnapshot(inventory, gOwnershipRes, gDisburseRes, gConfigRes, gClientsRes);
+        if (!isCurrent() || api.hasPendingMutations()) return;
         if (!Array.isArray(inventory.data.machines) || !Array.isArray(inventory.data.sales)) {
-          throw new Error('Invalid inventory snapshot.');
+          throw snapshotFailure(inventory, '/global/inventory');
         }
         setChinaExpenses([]);
         setPartnerExpenseTotals(inventory.data.expenseTotals || null);
@@ -370,32 +371,43 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         api.setReadOnly(false);
         setHasSnapshot(true);
         setDataStale(false);
+        setSnapshotError('');
       }
-    } catch {
-      if (isCurrent()) {
-        api.setReadOnly(true);
-        setDataStale(true);
-      }
+    };
+    setLoading(true);
+    try {
+      await withSnapshotRetry(loadSnapshot, isCurrent, markFailed);
     } finally {
       if (sequence === fetchSequence.current) setLoading(false);
     }
   }, [currentUser]);
 
+  const fetchAllData = useCallback(() => scheduleSnapshot(refreshSnapshot, api.getMutationVersion()),
+    [refreshSnapshot, scheduleSnapshot]);
+
   useEffect(() => {
     api.setReadOnly(true);
     setHasSnapshot(false);
     setDataStale(true);
+    setSnapshotError('');
     api.setUnavailableHandler(() => setDataStale(true));
-    fetchAllData();
-    const timer = setInterval(fetchAllData, 20000);
-    window.addEventListener('online', fetchAllData);
+    let stopped = false;
+    let timer;
+    const poll = async () => {
+      await fetchAllData();
+      if (!stopped) timer = setTimeout(poll, 20000);
+    };
+    const reconnect = () => scheduleSnapshot(refreshSnapshot, api.getMutationVersion(), true);
+    poll();
+    window.addEventListener('online', reconnect);
     return () => {
+      stopped = true;
       fetchSequence.current++;
       api.setUnavailableHandler(null);
-      clearInterval(timer);
-      window.removeEventListener('online', fetchAllData);
+      clearTimeout(timer);
+      window.removeEventListener('online', reconnect);
     };
-  }, [fetchAllData]);
+  }, [fetchAllData, refreshSnapshot, scheduleSnapshot]);
 
   // Global 401 unauthorized / invalidated session handler
   useEffect(() => {
@@ -2017,6 +2029,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
               <button type="button" disabled={loading} onClick={fetchAllData} className="ml-3 underline">
                 {loading ? 'Refreshing...' : 'Retry now'}
               </button>
+              {snapshotError && <p className="mt-1">{snapshotError}</p>}
             </div>
           )}
           {hasSnapshot && (isGlobal ? (

@@ -52,6 +52,7 @@ function saveOperation(key, value) {
 }
 
 export const getMutationVersion = () => mutationVersion;
+const hasPendingMutations = () => [...pendingMutations.values()].some(entry => entry.promise);
 export const setReadOnly = value => { readOnly = value; };
 export const setUnavailableHandler = handler => { unavailableHandler = handler; };
 const unavailable = () => ({
@@ -129,10 +130,18 @@ async function req(url, options = {}) {
   }
 
   const request = (async () => {
+    const endpoint = url.slice(API_BASE.length).split('?')[0];
     try {
-      const response = await fetch(url, { ...options, headers, cache: 'no-store', signal: AbortSignal.timeout(20000) });
-      const json = await response.json().catch(() => null);
-      if (response.status === 503 && !url.includes('/auth/login')) onUnavailable();
+      const signal = AbortSignal.timeout(20000);
+      const response = await fetch(url, { ...options, headers, cache: 'no-store', signal });
+      const json = await response.json().catch(() => {
+        signal.throwIfAborted();
+        return null;
+      });
+      const reference = response.headers.get('X-Request-Id') || json?.requestId;
+      const requestId = typeof reference === 'string' && /^[a-f0-9-]{36}$/i.test(reference) ? reference : undefined;
+      const diagnostics = { status: response.status, endpoint, requestId };
+      if ([502, 503, 504].includes(response.status) && token === getToken() && !url.includes('/auth/login')) onUnavailable();
       if (response.status === 401 && token === getToken() && !url.includes('/auth/login')) {
         const onExpired = cashier ? spareExpired : unauthorizedHandler;
         onExpired?.(json);
@@ -143,18 +152,19 @@ async function req(url, options = {}) {
           pendingMutations.delete(fingerprint);
           saveOperation(persistedKey, null);
         }
-        return { success: false, status: response.status, code: json?.code, message, error: message };
+        return { success: false, ...diagnostics, code: json?.code, message, error: message };
       }
       if (fingerprint) {
         pendingMutations.delete(fingerprint);
         saveOperation(persistedKey, null);
       }
       return typeof json.success === 'boolean'
-        ? { ...json, status: response.status }
-        : { success: true, status: response.status, data: json };
+        ? { ...json, ...diagnostics }
+        : { success: true, ...diagnostics, data: json };
     } catch (err) {
-      onUnavailable();
-      return { success: false, error: err.message, message: err.message };
+      if (token === getToken() && err.name !== 'AbortError') onUnavailable();
+      const kind = err.name === 'TimeoutError' ? 'timeout' : err.name === 'AbortError' ? 'cancelled' : 'network';
+      return { success: false, endpoint, kind, error: err.message, message: err.message };
     } finally {
       if (fingerprint) {
         mutationVersion++;
@@ -175,12 +185,12 @@ function chinaPath(kind, filters = {}, path = '') {
 
 const invalidData = { success: false, error: 'Unexpected response from the ERP API.' };
 function ensureArray(res) {
-  return res.success && !Array.isArray(res.data) ? invalidData : res;
+  return res.success && !Array.isArray(res.data) ? { ...res, ...invalidData } : res;
 }
 
 function ensureObject(res) {
   return res.success && (res.data === null || typeof res.data !== 'object' || Array.isArray(res.data))
-    ? invalidData : res;
+    ? { ...res, ...invalidData } : res;
 }
 
 const J = { 'Content-Type': 'application/json' };
@@ -205,6 +215,7 @@ export const api = {
   setUnavailableHandler,
   setReadOnly,
   getMutationVersion,
+  hasPendingMutations,
 
   async getSystemStatus() { return req(`${API_BASE}/system/status`); },
 
