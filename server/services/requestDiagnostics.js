@@ -119,6 +119,19 @@ function beginRequest(req, res, next) {
     }));
   };
   res.set('X-Request-Id', requestId);
+  if (['POST', 'PUT', 'DELETE'].includes(req.method) &&
+      /^\/local\/(customers|machines)(?:\/[^/]+)?$/.test(req.path)) {
+    const route = req.path.split('/').slice(0, 3).join('/');
+    res.once('finish', () => {
+      trace.stage('response.finish');
+      console.info(JSON.stringify({ event: 'api.local_mutation', requestId, method: req.method, route,
+        status: res.statusCode, durationMs: round(performance.now() - started), timingsMs }));
+    });
+    res.once('close', () => {
+      if (!res.writableFinished) console.warn(JSON.stringify({ event: 'api.local_mutation_connection_closed',
+        requestId, method: req.method, route, operation, durationMs: round(performance.now() - started) }));
+    });
+  }
   if (req.method === 'GET' && req.path === '/local/machines') {
     res.on('finish', () => {
       if (res.statusCode !== 200) return;

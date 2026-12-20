@@ -10,7 +10,7 @@ const ChinaShipment = require('../models/ChinaShipment');
 const { verifyChinaItemSku, withSummary } = require('../services/chinaInventory');
 
 function mutationContext(req) {
-  return { actor: req.user.sub || req.user.role, key: req.get('Idempotency-Key') };
+  return { actor: req.user.sub || req.user.role, key: req.get('Idempotency-Key'), trace: req.res.locals.diagnostics };
 }
 
 function updateBody(req) {
@@ -431,7 +431,8 @@ router.delete('/local/machines/:id', requireAuth, requireAdmin, async (req, res)
 router.get('/local/rental-ledger', requireAuth, requireAdmin, async (req, res) => {
   try {
     const trace = res.locals.diagnostics;
-    const ledger = await getLocalRentalLedger({ trace, options: trace.readOptions, compact: req.query.detail === 'summary' });
+    const ledger = await getLocalRentalLedger({ trace, options: trace.readOptions, compact: req.query.detail === 'summary',
+      projected: req.query.detail !== 'full' });
     await sendRentalRead(res, ledger);
   } catch (err) {
     respondError(res, err);
@@ -442,7 +443,7 @@ router.get('/local/customers', requireAuth, requireAdmin, async (req, res) => {
   try {
     const trace = res.locals.diagnostics;
     await sendRentalRead(res, await trace.measure('customers.query',
-      () => store.getLocalCustomers(trace.customerReadOptions, trace)));
+      () => store.getLocalCustomers(trace.customerReadOptions, trace, { full: req.query.detail === 'full' })));
   } catch (err) {
     respondError(res, err, 500);
   }
@@ -457,6 +458,14 @@ router.post('/local/customers', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
+router.get('/local/customers/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    res.json(await store.getLocalCustomer(req.params.id, { maxTimeMS: 15000, signal: AbortSignal.timeout(17000) }));
+  } catch (err) {
+    respondError(res, err);
+  }
+});
+
 router.put('/local/customers/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
     const updated = await store.updateLocalCustomer(req.params.id, updateBody(req), mutationContext(req));
@@ -468,7 +477,7 @@ router.put('/local/customers/:id', requireAuth, requireAdmin, async (req, res) =
 
 router.delete('/local/customers/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
-    await store.deleteLocalCustomer(req.params.id);
+    await store.deleteLocalCustomer(req.params.id, mutationContext(req));
     res.json({ success: true, message: `Customer ${req.params.id} deleted.` });
   } catch (err) {
     respondError(res, err, 500);

@@ -154,6 +154,8 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   const [scheduleSnapshot] = useState(createSnapshotRefresh);
   const fetchSequence = useRef(0);
   const validated = useRef(null);
+  const pendingReturn = useRef(null);
+  const pendingRegistration = useRef(null);
 
   // Toast Helper
   const addToast = useCallback((message, type = 'info') => {
@@ -408,10 +410,18 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
     api.setReadOnly(true);
     setReadiness(null);
     validated.current = null;
+    pendingReturn.current = null;
+    pendingRegistration.current = null;
     setDataStale(true);
     setSnapshotErrors({});
     setDocumentConfig(null);
-    api.setUnavailableHandler(() => setDataStale(true));
+    api.setUnavailableHandler(({ mutation } = {}) => {
+      setDataStale(true);
+      if (mutation) {
+        validated.current = null;
+        queueMicrotask(() => scheduleSnapshot(refreshSnapshot, api.getMutationVersion(), true));
+      }
+    });
     let stopped = false;
     let timer;
     const poll = async () => {
@@ -859,7 +869,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setGlobalConfig(prev => ({ ...prev, usdRate: newRate }));
         addToast(`USD Spot Rate updated to ${newRate} LKR`, "success");
-      }
+      } else addToast(res.error || "Failed to update USD rate", "error");
     } catch {
       addToast("Failed to update USD rate", "error");
     }
@@ -1013,7 +1023,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setGlobalSales(prev => prev.map(s => s.id === sale.id ? res.data : s));
         addToast(`Invoice #${sale.id} marked as fully settled / paid!`, "success");
-      }
+      } else addToast(res.error || "Failed to update payment status", "error");
     } catch {
       addToast("Failed to update payment status", "error");
     }
@@ -1056,7 +1066,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setGlobalClients(prev => prev.filter(c => c.id !== id));
         addToast("Client profile removed from master directory.", "info");
-      }
+      } else addToast(res.error || "Failed to delete client", "error");
     } catch {
       addToast("Failed to delete client", "error");
     }
@@ -1207,6 +1217,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         const res = await api.updateLocalCustomer(selectedLocalCustomer.id, { ...custData, rentals: undefined, __v: selectedLocalCustomer.__v ?? 0 });
         if (res.success) {
           setLocalCustomers(prev => prev.map(c => c.id === selectedLocalCustomer.id ? res.data : c));
+          fetchAllData();
           addToast("Client account & machinery allocations updated!", "success");
           setIsLocalCustomerModalOpen(false);
           setSelectedLocalCustomer(null);
@@ -1214,9 +1225,15 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
           addToast(res.error || "Failed to update customer", "error");
         }
       } else {
-        const res = await api.addLocalCustomer(custData);
+        const token = api.getAuthToken();
+        const pending = pendingRegistration.current;
+        const body = pending?.token === token && pending.body.id === custData.id ? pending.body : custData;
+        const res = await api.addLocalCustomer(body);
+        if (res.uncertain) pendingRegistration.current = { token, body };
+        else if (res.success || res.status !== 503) pendingRegistration.current = null;
         if (res.success) {
-          setLocalCustomers(prev => [res.data, ...prev]);
+          setLocalCustomers(prev => [res.data, ...prev.filter(customer => customer.id !== res.data.id)]);
+          fetchAllData();
           addToast("New Garment Manufacturer registered!", "success");
           setIsLocalCustomerModalOpen(false);
           setSelectedLocalCustomer(null);
@@ -1236,7 +1253,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === cust.id ? res.data : c));
         addToast(cust.isArchived ? "Customer unarchived!" : "Customer archived.", "info");
-      }
+      } else addToast(res.error || "Failed to archive customer", "error");
     } catch {
       addToast("Failed to archive customer", "error");
     }
@@ -1248,7 +1265,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setLocalCustomers(prev => prev.filter(c => c.id !== id));
         addToast("Customer deleted from database.", "info");
-      }
+      } else addToast(res.error || "Failed to delete customer", "error");
     } catch {
       addToast("Failed to delete customer", "error");
     }
@@ -1284,7 +1301,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
         fetchAllData();
         addToast(`Fleet item ${updatedRental.model || ''} updated!`, "success");
-      }
+      } else addToast(res.error || "Failed to update fleet item", "error");
     } catch {
       addToast("Failed to update fleet item", "error");
     }
@@ -1301,7 +1318,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalCustomers(prev => prev.map(c => c.id === customerId ? res.data : c));
         fetchAllData();
         addToast(`Machinery ${deletedItem?.model || ''} removed from fleet & restocked to Central Yard!`, "info");
-      }
+      } else addToast(res.error || "Failed to remove fleet machine", "error");
     } catch {
       addToast("Failed to remove fleet machine", "error");
     }
@@ -1346,7 +1363,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalPayments(prev => prev.filter(p => p.id !== id));
         addToast("Payment rolled back.", "info");
         fetchAllData();
-      }
+      } else addToast(res.error || "Failed to delete payment", "error");
     } catch {
       addToast("Failed to delete payment", "error");
     }
@@ -1370,27 +1387,39 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
           item.model?.trim().toLowerCase() === model && item.serialNumber?.trim().toLowerCase() === serial);
         if (matches.length === 1) mId = matches[0].machineId;
       }
-      if (!customer.rentals?.some(rental => rental.machineId === mId)) {
+      const rental = customer.rentals?.find(item => item.machineId === mId);
+      if (!rental) {
         addToast('Select an existing rental before recording a return.', 'error');
         return;
       }
+      const token = api.getAuthToken();
+      const pending = pendingReturn.current;
+      const prior = pending?.token === token && pending.customerId === customer.id && pending.machineId === mId ? pending : null;
+      if (rental.status !== 'Active' && !prior) {
+        addToast('This rental has already been returned.', 'error');
+        return;
+      }
+      const submitted = prior?.returnData || returnData;
       const updatedRentals = (customer.rentals || []).map(r => {
         if (r.machineId === mId) {
           return {
             ...r,
             status: 'Returned',
-            returnDate: returnData.returnDate,
+            returnDate: submitted.returnDate,
             returnDetails: {
-              slipNo: returnData.slipNo, returnDate: returnData.returnDate,
-              condition: returnData.condition, remarks: returnData.remarks,
-              inspector: returnData.inspector, deductAmount: returnData.deductAmount
+              slipNo: submitted.slipNo, returnDate: submitted.returnDate,
+              condition: submitted.condition, remarks: submitted.remarks,
+              inspector: submitted.inspector, deductAmount: submitted.deductAmount
             }
           };
         }
         return r;
       });
 
-      const res = await api.updateLocalCustomer(customer.id, { rentals: updatedRentals, __v: customer.__v ?? 0 });
+      const body = prior?.body || { rentals: updatedRentals, __v: customer.__v ?? 0 };
+      const res = await api.updateLocalCustomer(customer.id, body);
+      if (res.uncertain) pendingReturn.current = { token, customerId: customer.id, machineId: mId, body, returnData: submitted };
+      else if (res.success || res.status !== 503) pendingReturn.current = null;
       if (res.success) {
         setLocalCustomers(prev => prev.map(c => c.id === customer.id ? res.data : c));
         setIsLocalReturnModalOpen(false);
@@ -1402,15 +1431,17 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
           type: 'RETURN',
           customer,
           returnedMachines: [{
-            model: returnData.model || returnData.customModel,
-            serialNumber: returnData.serialNumber || returnData.customSerial,
-            rentRate: returnData.deductAmount
+            model: rental.model,
+            serialNumber: rental.serialNumber,
+            rentRate: submitted.deductAmount
           }],
-          meta: returnData
+          meta: submitted
         });
 
         fetchAllData();
-        addToast("Machine returned to Kosgama Central Yard. Return Note generated!", "success");
+        addToast("Machine return recorded. Return Note generated!", "success");
+      } else {
+        addToast(res.error || "Failed to process machine return", "error");
       }
     } catch {
       addToast("Failed to process machine return", "error");
@@ -1420,7 +1451,10 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
   const handleRollbackMachineReturn = async (customerId, machineId) => {
     try {
       const customer = localCustomers.find(c => c.id === customerId);
-      if (!customer) return;
+      if (!customer?.rentals?.some(rental => rental.machineId === machineId && rental.status === 'Returned')) {
+        addToast("Select an existing returned rental.", "error");
+        return;
+      }
 
       const updatedRentals = (customer.rentals || []).map(r => {
         if (r.machineId === machineId) {
@@ -1439,7 +1473,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalCustomers(prev => prev.map(c => c.id === customer.id ? res.data : c));
         fetchAllData();
         addToast("Return rolled back! Machine is now Active on hire.", "info");
-      }
+      } else addToast(res.error || "Failed to rollback return", "error");
     } catch {
       addToast("Failed to rollback return", "error");
     }
@@ -1509,7 +1543,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         setIsLocalPurchaseModalOpen(false);
         addToast("Inward sourced purchase recorded!", "success");
-      }
+      } else addToast(res.error || "Failed to record purchase", "error");
     } catch {
       addToast("Failed to record purchase", "error");
     }
@@ -1528,7 +1562,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         setIsLocalPartnerReturnModalOpen(false);
         addToast("Debit note return recorded!", "success");
-      }
+      } else addToast(res.error || "Failed to record return", "error");
     } catch {
       addToast("Failed to record return", "error");
     }
@@ -1547,7 +1581,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         setIsLocalPartnerPaymentModalOpen(false);
         addToast("Partner payment voucher recorded!", "success");
-      }
+      } else addToast(res.error || "Failed to record partner payment", "error");
     } catch {
       addToast("Failed to record partner payment", "error");
     }
@@ -1562,7 +1596,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         addToast("Purchase removed.", "info");
-      }
+      } else addToast(res.error || "Failed to remove purchase", "error");
     } catch {
       addToast("Failed to remove purchase", "error");
     }
@@ -1577,7 +1611,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setLocalPartners(prev => prev.map(p => p.id === partnerId ? res.data : p));
         addToast("Return removed.", "info");
-      }
+      } else addToast(res.error || "Failed to remove return", "error");
     } catch {
       addToast("Failed to remove return", "error");
     }
@@ -1619,7 +1653,7 @@ function LegacyApp({ onSpareLogin, initialNotice }) {
       if (res.success) {
         setLocalExpenses(prev => prev.filter(e => e.id !== id));
         addToast("Expense deleted.", "info");
-      }
+      } else addToast(res.error || "Failed to delete expense", "error");
     } catch {
       addToast("Failed to delete expense", "error");
     }

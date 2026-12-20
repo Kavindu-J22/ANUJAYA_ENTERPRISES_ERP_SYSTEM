@@ -120,7 +120,7 @@ function stableJson(value) {
 }
 
 async function runMutation(scope, payload, context, work, { requireKey = false, replay: loadResult } = {}) {
-  const { key, actor = 'system' } = context || {};
+  const { key, actor = 'system', trace } = context || {};
   if ((key !== undefined || requireKey) &&
       (typeof key !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(key))) {
     fail(400, 'A UUID v4 Idempotency-Key is required.');
@@ -137,19 +137,25 @@ async function runMutation(scope, payload, context, work, { requireKey = false, 
   try {
     return await transaction(async session => {
       if (key) {
+        trace?.stage('idempotency.lookup');
         const existing = await Record.findById(id).session(session).lean();
         if (existing) return replay(existing, session);
       }
       const audit = async (kind, movement) => {
+        const previous = trace?.operation;
+        trace?.stage('audit.write');
         await Record.create([{ _id: randomUUID(), kind, actor, operationId, movement, at: new Date() }], { session });
+        if (previous) trace.stage(previous);
       };
+      trace?.stage('mutation.work');
       const result = await work(session, audit);
       if (key) {
         // Keep the durable claim and result in the same commit as the business mutation.
+        trace?.stage('idempotency.record');
         await Record.create([{ _id: id, kind: 'request', actor, operationId, fingerprint, result: loadResult ? result.id : result, at: new Date() }], { session });
       }
       return result;
-    });
+    }, trace);
   } catch (error) {
     if (key && error.code === 11000) {
       const existing = await Record.findById(id).lean();

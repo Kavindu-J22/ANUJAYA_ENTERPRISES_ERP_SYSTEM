@@ -61,9 +61,9 @@ const unavailable = () => ({
   error: 'The ERP is read-only while data is unavailable.'
 });
 
-function markUnavailable() {
+function markUnavailable(mutation = false) {
   setReadOnly(true);
-  unavailableHandler?.();
+  unavailableHandler?.({ mutation });
 }
 
 export function getAuthToken() {
@@ -106,7 +106,7 @@ async function req(url, options = {}) {
     if (cashier) {
       spareReadOnly = true;
       spareUnavailable?.();
-    } else markUnavailable();
+    } else markUnavailable(mutation);
   };
   const token = getToken();
   const method = options.method || 'GET';
@@ -152,18 +152,21 @@ async function req(url, options = {}) {
       const reference = response.headers.get('X-Request-Id') || json?.requestId;
       requestId = typeof reference === 'string' && /^[a-f0-9-]{36}$/i.test(reference) ? reference : undefined;
       const diagnostics = { status: response.status, endpoint, requestId, phase: json == null ? phase : undefined };
-      if (!optionalRead && [502, 503, 504].includes(response.status) && token === getToken() && !url.includes('/auth/login')) onUnavailable();
+      if (!mutation && !optionalRead && [502, 503, 504].includes(response.status) && token === getToken() && !url.includes('/auth/login')) onUnavailable();
       if (response.status === 401 && token === getToken() && !url.includes('/auth/login')) {
         const onExpired = cashier ? spareExpired : unauthorizedHandler;
         onExpired?.(json);
       }
       if (!response.ok || json?.success === false || json == null) {
         const message = json?.message || json?.error || `Invalid API response (HTTP ${response.status}).`;
-        if (fingerprint && response.status < 500 && response.status !== 408) {
+        const uncertain = mutation && (response.status >= 500 || response.status === 408 || (response.ok && json == null));
+        if (uncertain && token === getToken()) onUnavailable();
+        if (fingerprint && !uncertain && response.status >= 400 && response.status < 500) {
           pendingMutations.delete(fingerprint);
           saveOperation(persistedKey, null);
         }
-        return { success: false, ...diagnostics, code: json?.code, message, error: message };
+        const detail = `${message} (HTTP ${response.status}${requestId ? `, request ${requestId}` : ''})`;
+        return { success: false, ...diagnostics, uncertain, code: json?.code, message: detail, error: detail };
       }
       if (fingerprint) {
         pendingMutations.delete(fingerprint);
@@ -175,7 +178,10 @@ async function req(url, options = {}) {
     } catch (err) {
       if (!optionalRead && token === getToken() && err.name !== 'AbortError') onUnavailable();
       const kind = err.name === 'TimeoutError' ? 'timeout' : err.name === 'AbortError' ? 'cancelled' : 'network';
-      return { success: false, endpoint, kind, phase, requestId, error: err.message, message: err.message };
+      const message = mutation
+        ? 'The transaction outcome could not be confirmed. Refresh the ERP and retry the same operation.'
+        : err.message;
+      return { success: false, endpoint, kind, phase, requestId, uncertain: mutation, error: message, message };
     } finally {
       if (fingerprint) {
         mutationVersion++;

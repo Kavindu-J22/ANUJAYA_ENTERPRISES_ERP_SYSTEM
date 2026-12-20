@@ -17,12 +17,17 @@ const ChinaShipment = require('../models/ChinaShipment');
 
 const { fail, numeric, cleanFields, modelFields, runMutation, transaction, readInventorySnapshot, lockLocalInventory, getAuditEvents } = require('../services/integrity');
 const { idQuery: toIdQuery, grossStock, activeSold, saleFields, globalMachineFields, checkSaleMovement } = require('../services/globalInventory');
-const { allocations, loadYard, loadYardSnapshot, validateAllocations, prepareRentals, auditAllocationChanges } = require('../services/localInventory');
+const { allocations, loadYardSnapshot, loadYardAllocations, validateAllocations, prepareRentals, auditAllocationChanges } = require('../services/localInventory');
+const { customerProjection } = require('../services/customerProjection');
 const { withSummary, receiveChinaShipmentStock } = require('../services/chinaInventory');
 
 function replayDocument(Model) {
   return { replay: (id, session) => Model.findOne({ id }).session(session || null).lean() };
 }
+
+const replayCustomer = {
+  replay: (id, session) => LocalCustomer.findOne({ id }).select(customerProjection).session(session || null).lean()
+};
 
 function checkVersion(doc, version) {
   if (version !== (doc.__v ?? 0)) fail(409, 'This record changed. Refresh it before retrying.');
@@ -279,22 +284,26 @@ const store = {
     const updates = modelFields(LocalMachine, data, ['id']);
     if ('totalYardStock' in updates) updates.totalYardStock = numeric(updates.totalYardStock, 'Yard stock', { integer: true });
     return runMutation(`local-machine:update:${id}`, data, context, async (session, audit) => {
+      const trace = context?.trace;
+      trace?.stage('inventory.lock');
       await lockLocalInventory(session);
+      trace?.stage('machine.lookup');
       const machine = await LocalMachine.findOne(toIdQuery(id)).session(session).lean();
       if (!machine) fail(404, 'Yard machine not found.');
       if (data.__v !== undefined) checkVersion(machine, data.__v);
-      const { machines, customers } = await loadYard(session);
-      const { counts } = allocations(customers, machines);
+      const { machines, customers } = await loadYardAllocations(session, trace);
+      const { counts } = allocations(customers, machines, { indexMachines: true });
       const before = machine.totalYardStock ?? 0;
       const after = updates.totalYardStock ?? before;
       const active = counts.get(machine.id) || 0;
       if (after !== before && after < active) fail(409, 'Yard stock cannot be below active rentals.');
       const proposed = machines.map(item => item.id === machine.id ? { ...item, ...updates } : item);
-      const afterCounts = allocations(customers, proposed).counts;
+      const afterCounts = allocations(customers, proposed, { indexMachines: true }).counts;
       if (machines.some(item => afterCounts.get(item.id) !== counts.get(item.id))) {
         fail(409, 'This change would alter the inventory linkage of active legacy rentals.');
       }
       if (after !== before) await audit('local.stock-adjusted', { machineId: machine.id, before, delta: after - before, after });
+      trace?.stage('machine.update');
       return LocalMachine.findByIdAndUpdate(machine._id, { $set: updates, $inc: { __v: 1 } },
         { returnDocument: 'after', runValidators: true, session }).lean();
     }, replayDocument(LocalMachine));
@@ -302,12 +311,16 @@ const store = {
 
   async deleteLocalMachine(id, context) {
     return runMutation(`local-machine:delete:${id}`, {}, context, async (session, audit) => {
+      const trace = context?.trace;
+      trace?.stage('inventory.lock');
       await lockLocalInventory(session);
+      trace?.stage('machine.lookup');
       const machine = await LocalMachine.findOne(toIdQuery(id)).session(session).lean();
       if (!machine) return true;
-      const { machines, customers } = await loadYard(session);
-      if (allocations(customers, machines).counts.get(machine.id) ||
-          customers.some(customer => customer.rentals?.some(rental => rental.yardMachineId === machine.id))) {
+      const { machines, customers } = await loadYardAllocations(session, trace);
+      const active = allocations(customers, machines, { indexMachines: true }).counts.get(machine.id);
+      trace?.stage('machine.historicalReferences');
+      if (active || await LocalCustomer.exists({ 'rentals.yardMachineId': machine.id }).session(session)) {
         fail(409, 'Yard machine is linked to customer rentals.');
       }
       await LocalMachine.deleteOne({ _id: machine._id }, { session });
@@ -317,13 +330,14 @@ const store = {
     });
   },
 
-  async getLocalCustomers(options, trace) {
+  async getLocalCustomers(options, trace, { full = true } = {}) {
     const session = await LocalCustomer.startSession({ snapshot: true });
     let cursor;
     try {
       cursor = LocalCustomer.collection.find({}, {
         maxTimeMS: 40000, signal: options?.signal || AbortSignal.timeout(45000),
         ...options, sort: { createdAt: 1, _id: 1 },
+        ...(!full && { projection: customerProjection }),
         readPreference: 'primary', session, batchSize: 1000
       });
       const first = trace
@@ -347,6 +361,14 @@ const store = {
         await session.endSession();
       }
     }
+  },
+
+  async getLocalCustomer(id, options) {
+    const query = LocalCustomer.findOne(toIdQuery(id)).lean();
+    if (options) query.setOptions(options);
+    const customer = await query;
+    if (!customer) fail(404, 'Customer not found.');
+    return customer;
   },
 
   async getAlertCustomers(options) {
@@ -374,51 +396,76 @@ const store = {
   async addLocalCustomer(data, context) {
     const input = modelFields(LocalCustomer, data);
     return runMutation('local-customer:create', input, context, async (session, audit) => {
+      const trace = context?.trace;
+      trace?.stage('inventory.lock');
       await lockLocalInventory(session);
-      const { customers, machines } = await loadYard(session);
       const id = input.id || `c_${randomUUID()}`;
-      const rentals = prepareRentals(input.rentals ?? [], [], machines);
-      const code = input.code || `CUST-${String(customers.length + 1).padStart(3, '0')}`;
-      const before = allocations(customers, machines);
-      const after = allocations([...customers, { id, rentals }], machines);
-      validateAllocations(before, after, machines);
+      trace?.stage('customer.count');
+      const code = input.code || `CUST-${String(await LocalCustomer.countDocuments().hint('_id_').session(session) + 1).padStart(3, '0')}`;
+      const provided = input.rentals ?? [];
+      if (!Array.isArray(provided)) fail(400, 'Expected a rental list.');
+      let rentals = [];
+      let before;
+      let machines;
+      if (provided.length) {
+        const yard = await loadYardAllocations(session, trace);
+        machines = yard.machines;
+        rentals = prepareRentals(provided, [], machines);
+        before = allocations(yard.customers, machines, { indexMachines: true });
+        const after = allocations([...yard.customers, { id, rentals }], machines, { indexMachines: true });
+        validateAllocations(before, after, machines);
+      }
+      trace?.stage('customer.create');
       const [customer] = await LocalCustomer.create([{ ...input, id, code, rentals }], { session });
-      await auditAllocationChanges(before, machines, id, [], rentals, audit);
+      if (rentals.length) await auditAllocationChanges(before, machines, id, [], rentals, audit);
       return customer.toObject();
-    }, replayDocument(LocalCustomer));
+    }, replayCustomer);
   },
 
   async updateLocalCustomer(id, data, context) {
     const updates = modelFields(LocalCustomer, data, ['id']);
     return runMutation(`local-customer:update:${id}`, data, context, async (session, audit) => {
-      const customer = await LocalCustomer.findOne(toIdQuery(id)).session(session).lean();
+      const trace = context?.trace;
+      if ('rentals' in updates) {
+        trace?.stage('inventory.lock');
+        await lockLocalInventory(session);
+      }
+      trace?.stage('customer.lookup');
+      const customer = await LocalCustomer.findOne(toIdQuery(id))
+        .select('id __v' + ('rentals' in updates ? ' rentals' : '')).session(session).lean();
       if (!customer) fail(404, 'Customer not found.');
       const next = { ...updates };
       if ('rentals' in updates) {
         checkVersion(customer, data.__v);
-        await lockLocalInventory(session);
-        const { customers, machines } = await loadYard(session);
+        const { customers, machines } = await loadYardAllocations(session, trace);
         next.rentals = prepareRentals(updates.rentals, customer.rentals || [], machines);
-        const before = allocations(customers, machines);
-        const after = allocations(customers.map(item => item.id === customer.id ? { ...item, rentals: next.rentals } : item), machines);
+        const before = allocations(customers, machines, { indexMachines: true });
+        const proposed = [...customers.filter(item => item.id !== customer.id),
+          { id: customer.id, rentals: next.rentals }];
+        const after = allocations(proposed, machines, { indexMachines: true });
         validateAllocations(before, after, machines);
         await auditAllocationChanges(before, machines, customer.id, customer.rentals || [], next.rentals, audit);
       } else if (data.__v !== undefined) {
         checkVersion(customer, data.__v);
       }
+      trace?.stage('customer.update');
       return LocalCustomer.findByIdAndUpdate(customer._id, { $set: next, $inc: { __v: 1 } },
-        { returnDocument: 'after', runValidators: true, session }).lean();
-    }, replayDocument(LocalCustomer));
+        { returnDocument: 'after', runValidators: true, session }).select(customerProjection).lean();
+    }, replayCustomer);
   },
 
-  async deleteLocalCustomer(id) {
-    return transaction(async session => {
-      const customer = await LocalCustomer.findOne(toIdQuery(id)).session(session).lean();
+  async deleteLocalCustomer(id, context) {
+    return runMutation(`local-customer:delete:${id}`, {}, context, async session => {
+      context?.trace?.stage('inventory.lock');
+      await lockLocalInventory(session);
+      context?.trace?.stage('customer.lookup');
+      const customer = await LocalCustomer.findOne(toIdQuery(id)).select('id rentals.status').session(session).lean();
       if (!customer) return true;
       if (customer.rentals?.some(rental => rental.status === 'Active') ||
           await LocalPayment.exists({ customerId: customer.id }).session(session)) {
         fail(409, 'Customer has active rentals or recorded payments.');
       }
+      context?.trace?.stage('customer.delete');
       await LocalCustomer.deleteOne({ _id: customer._id }, { session });
       return true;
     });

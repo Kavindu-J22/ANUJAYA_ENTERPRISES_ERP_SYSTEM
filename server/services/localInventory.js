@@ -116,6 +116,15 @@ async function loadYardSnapshot(session, trace, options) {
   return { machines, customers };
 }
 
+async function loadYardAllocations(session, trace) {
+  trace?.stage('LocalMachine.find');
+  const machines = await findYardMachines(session);
+  trace?.stage('LocalCustomer.aggregate');
+  const customers = await yardAllocationCustomers(session).option({ batchSize: 1000 });
+  trace?.stage('inventory.allocations');
+  return { machines, customers };
+}
+
 function validateAllocations(before, after, machines) {
   for (const machine of machines) {
     const previous = before.counts.get(machine.id) || 0;
@@ -146,6 +155,9 @@ function prepareRentals(rentals, previous, machines) {
     const changed = Object.fromEntries(Object.entries(raw).filter(([field, value]) =>
       JSON.stringify(value) !== JSON.stringify(original?.[field])));
     const next = { ...original, ...modelFields(rentalModel, changed) };
+    if (original?.returnDetails && next.returnDetails && typeof next.returnDetails === 'object') {
+      next.returnDetails = { ...original.returnDetails, ...next.returnDetails };
+    }
     if (next.isPartnerMachine && (!next.partnerId || next.yardMachineId)) fail(400, 'Invalid partner rental linkage.');
     if (next.inventorySource && !['YARD', 'EXTERNAL'].includes(next.inventorySource)) fail(400, 'Invalid rental inventory source.');
     if (next.inventorySource === 'EXTERNAL' && next.yardMachineId) fail(400, 'External rentals cannot consume yard stock.');
@@ -193,5 +205,5 @@ async function auditAllocationChanges(before, machines, customerId, previous, ne
   }
 }
 
-module.exports = { resolveYardMachine, allocations, loadYard, loadYardSnapshot, yardAllocationCustomers,
+module.exports = { resolveYardMachine, allocations, loadYard, loadYardSnapshot, loadYardAllocations, yardAllocationCustomers,
   validateAllocations, prepareRentals, auditAllocationChanges };

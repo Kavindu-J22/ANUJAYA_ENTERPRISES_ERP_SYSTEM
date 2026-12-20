@@ -15,10 +15,13 @@ export function LocalCustomerModal({
   const [address, setAddress] = useState('');
   const [nic, setNic] = useState('REG-CLIENT');
   const [previousBalance, setPreviousBalance] = useState(0);
+  const [draftId, setDraftId] = useState('');
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       setName(initialData?.name || '');
+      setDraftId(initialData?.id || ('c_' + crypto.randomUUID()));
       setCode(initialData?.code || ('CUST-' + Math.floor(100 + Math.random() * 900)));
       setPhone(initialData?.phone || '');
       setEmail(initialData?.email || '');
@@ -30,13 +33,15 @@ export function LocalCustomerModal({
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || busy || !draftId) return;
 
+    const submittedCode = code.trim() || ('CUST-' + Math.floor(100 + Math.random() * 900));
+    if (!code.trim()) setCode(submittedCode);
     const payload = {
-      id: initialData?.id || ("c_" + Date.now()),
-      code: (code.trim() || ('CUST-' + Math.floor(100 + Math.random() * 900))),
+      id: initialData?.id || draftId,
+      code: submittedCode,
       name: name.trim(),
       phone: phone.trim(),
       email: email.trim(),
@@ -46,7 +51,8 @@ export function LocalCustomerModal({
       rentals: initialData?.rentals || []
     };
 
-    onSubmit(payload, mode);
+    setBusy(true);
+    try { await onSubmit(payload, mode); } finally { setBusy(false); }
   };
 
   return (
@@ -157,6 +163,7 @@ export function LocalCustomerModal({
 
           <button
             type="submit"
+            disabled={busy}
             className="w-full py-4 bg-gradient-to-r from-sky-600 to-emerald-600 hover:from-sky-500 hover:to-emerald-500 font-bold text-xs uppercase tracking-wider rounded-xl text-white shadow-xl transition flex items-center justify-center gap-2 mt-4"
           >
             <CheckCircle2 className="w-4 h-4" />
