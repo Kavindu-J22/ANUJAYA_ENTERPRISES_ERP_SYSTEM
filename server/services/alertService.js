@@ -175,11 +175,11 @@ function calculateAlertDetails(customer, localConfig, getCalculation, trace) {
   return trace ? trace.measureSync('alerts.result', result) : result();
 }
 
-async function readLedger({ trace, options, summary = false } = {}) {
+async function readLedger({ trace, options, summary = false, projected = false } = {}) {
   const read = (stage, query) => trace ? trace.measure(stage, query) : query();
   const [customers, payments, localConfig] = await Promise.all([
     read('customers.query', () => summary ? store.getAlertCustomers(options) :
-      store.getLocalCustomers(trace?.customerReadOptions || options, trace)),
+      store.getLocalCustomers(trace?.customerReadOptions || options, trace, { full: !projected })),
     read('payments.query', () => store.getLocalPayments(options, summary ? 'customerId month amount' : undefined)),
     read('config.query', () => store.getLocalConfig(undefined, options))
   ]);

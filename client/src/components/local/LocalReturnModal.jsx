@@ -40,6 +40,7 @@ export function LocalReturnModal({
   const [condition, setCondition] = useState("Good / Operational");
   const [remarks, setRemarks] = useState("Motor, Table & Stand verified intact at Kosgama Central Yard.");
   const [inspector, setInspector] = useState("Kosgama Yard Head");
+  const [busy, setBusy] = useState(false);
 
   // Synchronize when activeCustomer or prefilledRental changes
   useEffect(() => {
@@ -69,7 +70,7 @@ export function LocalReturnModal({
     }
     setSlipNo("RET-" + Date.now().toString().slice(-5));
     setReturnDate(new Date().toISOString().slice(0, 10));
-  }, [isOpen, activeCustomer?.id, prefilledRental, activeRentals.length]);
+  }, [isOpen, activeCustomer?.id, prefilledRental]);
 
   if (!isOpen) return null;
 
@@ -105,13 +106,15 @@ export function LocalReturnModal({
     }
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!activeCustomer) {
       alert("Please select a customer account first.");
       return;
     }
-    onSubmit({
+    if (busy) return;
+    setBusy(true);
+    try { await onSubmit({
       customer: activeCustomer,
       customerId: activeCustomer.id,
       machineId: selectedMachineId,
@@ -128,7 +131,7 @@ export function LocalReturnModal({
       condition,
       remarks,
       inspector
-    });
+    }); } finally { setBusy(false); }
   };
 
   return (
@@ -292,6 +295,7 @@ export function LocalReturnModal({
 
           <button
             type="submit"
+            disabled={busy}
             className="w-full py-3.5 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 font-bold text-xs uppercase tracking-wider rounded-xl text-white shadow-lg transition flex items-center justify-center gap-2 mt-4"
           >
             <CheckCircle2 className="w-4 h-4" />

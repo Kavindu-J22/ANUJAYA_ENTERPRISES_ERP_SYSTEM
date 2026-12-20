@@ -708,6 +708,126 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     }
   });
 
+  test('projected customer reads and compact write validation preserve large legacy histories', async t => {
+    const Customer = mongoose.model('LocalCustomer');
+    const Machine = mongoose.model('LocalMachine');
+    const store = require('../data/store');
+    const { transaction } = require('../services/integrity');
+    const { loadYard, loadYardAllocations } = require('../services/localInventory');
+    const id = 'CRUD-PROJECTION-YARD';
+    const historical = 'CRUD-PROJECTION-HISTORICAL';
+    const customerIds = Array.from({ length: 29 }, (_, index) => 'CRUD-PROJECTION-' + index);
+    const customerRows = customerIds.map((customerId, index) => ({
+      id: customerId, code: customerId, name: 'Synthetic customer',
+      baseOpeningBalance: 123, legacyAttachment: 'data:application/pdf;base64,' + 'A'.repeat(90000),
+      rentals: Array.from({ length: index < 2 ? 6 : 5 }, (_, n) => ({
+        machineId: customerId + '-' + n, status: 'Returned', model: 'Fixture',
+        rentRate: 500, startDate: '2025-01-01', returnDate: '2025-02-01',
+        ...(index === 0 && n === 0 && { yardMachineId: historical }),
+        legacyRentalField: 'B'.repeat(3000),
+        returnDetails: { returnDate: '2025-02-01', receivedBy: 'Fixture inspector', legacyCode: 'preserve' }
+      }))
+    }));
+    await Machine.collection.insertMany([
+      { id, brand: 'Test', model: id, machineCode: id, totalYardStock: 1 },
+      { id: historical, brand: 'Test', model: historical, machineCode: historical, totalYardStock: 1 }
+    ]);
+    await Customer.collection.insertMany(customerRows);
+    const newId = 'CRUD-PROJECTION-NEW';
+    const anotherId = 'CRUD-PROJECTION-ANOTHER';
+    const measure = async (label, work) => {
+      const start = performance.now();
+      const result = await work();
+      t.diagnostic(`${label}: ${Math.round(performance.now() - start)}ms`);
+      return result;
+    };
+    try {
+      const full = await measure('Full customer GET', () => expectApi(200, 'GET', '/local/customers?detail=full'));
+      const projected = await measure('Projected customer GET', () => expectApi(200, 'GET', '/local/customers'));
+      assert.equal(projected.length, full.length);
+      const fixture = projected.find(row => row.id === customerIds[0]);
+      assert.equal(fixture.rentals.length, 6);
+      assert.equal(fixture.rentals[0].returnDetails.receivedBy, 'Fixture inspector');
+      assert.equal(fixture.legacyAttachment, undefined);
+      assert.equal(fixture.rentals[0].legacyRentalField, undefined);
+      const bytes = rows => Buffer.byteLength(JSON.stringify(rows));
+      assert.ok(bytes(projected) < bytes(full) / 20);
+      t.diagnostic(`Customer response bytes: full ${bytes(full)}, projected ${bytes(projected)}`);
+      const diagnostic = await promisify(execFile)(process.execPath,
+        [path.join(__dirname, '../scripts/diagnoseCustomerReads.js')], { windowsHide: true });
+      const reports = diagnostic.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+      const topLevel = reports.find(row => row.name === 'topLevelFields');
+      const rentalFields = reports.find(row => row.name === 'rentalFields');
+      assert.ok(topLevel.fields.some(field => field.field === 'legacyAttachment' && !field.known && field.largeStrings === 29));
+      assert.ok(rentalFields.fields.some(field => field.field === 'legacyRentalField' && !field.known && field.count === 147));
+      assert.doesNotMatch(diagnostic.stdout, /CRUD-PROJECTION-|data:application\/pdf;base64/);
+      assert.equal((await expectApi(200, 'GET', '/local/customers/' + fixture.id)).legacyAttachment, customerRows[0].legacyAttachment);
+      const oldYard = await measure('Old transaction full allocation read', () => transaction(session => loadYard(session)));
+      const compact = await measure('Optimized transaction compact allocation read', () => transaction(session => loadYardAllocations(session)));
+      assert.ok(bytes(compact.customers) < bytes(oldYard.customers) / 10);
+      const count = await Customer.countDocuments();
+      const key = randomUUID();
+      const create = { id: newId, name: 'New fixture', rentals: [] };
+      const created = await measure('Customer registration without rentals', () => expectApi(201, 'POST', '/local/customers', create, { key }));
+      assert.equal(created.code, 'CUST-' + String(count + 1).padStart(3, '0'));
+      assert.equal((await expectApi(201, 'POST', '/local/customers', create, { key })).id, created.id);
+      const rental = { machineId: 'CRUD-ASSIGN', yardMachineId: id, inventorySource: 'YARD',
+        model: id, serialNumber: 'CRUD-SERIAL', status: 'Active', rentRate: 500 };
+      let current = await measure('Assignment to customer previously excluded from allocation projection',
+        () => expectApi(200, 'PUT', '/local/customers/' + newId, { rentals: [rental], __v: created.__v ?? 0 }));
+      await expectApi(409, 'POST', '/local/customers', { id: anotherId, name: 'Oversell', rentals: [{ ...rental, machineId: 'CRUD-SECOND' }] });
+      await expectApi(409, 'DELETE', '/local/machines/' + historical);
+      const putRental = async (label, changes) => {
+        current = await measure(label, () => expectApi(200, 'PUT', '/local/customers/' + newId,
+          { rentals: [{ ...current.rentals[0], ...changes }], __v: current.__v ?? 0 }));
+      };
+      await putRental('Rental edit', { rentRate: 600 });
+      await putRental('Machine return', { status: 'Returned', returnDate: '2026-12-20',
+        returnDetails: { slipNo: 'CRUD-RETURN', returnDate: '2026-12-20', remarks: 'Fixture', deductAmount: 600 } });
+      assert.equal((await expectApi(200, 'GET', '/local/machines')).find(row => row.id === id).availableInYard, 1);
+      await putRental('Return rollback', { status: 'Active', returnDate: null, returnDetails: null });
+      assert.equal((await expectApi(200, 'GET', '/local/machines')).find(row => row.id === id).availableInYard, 0);
+      await measure('Machine stock update', () => expectApi(200, 'PUT', '/local/machines/' + id, { totalYardStock: 2 }));
+      const second = await measure('Customer registration with yard and external rentals', () =>
+        expectApi(201, 'POST', '/local/customers', { id: anotherId, name: 'Second fixture', rentals: [
+          { ...rental, machineId: 'CRUD-SECOND', serialNumber: 'CRUD-SECOND-SERIAL' },
+          { machineId: 'CRUD-EXTERNAL', inventorySource: 'EXTERNAL', model: id, serialNumber: 'CRUD-EXTERNAL-SN', status: 'Active' },
+          { machineId: 'CRUD-PARTNER-RENTAL', isPartnerMachine: true, partnerId: 'FIXTURE-PARTNER', model: id,
+            serialNumber: 'CRUD-PARTNER-SN', status: 'Active' }
+        ] }));
+      const externalReturned = await expectApi(200, 'PUT', '/local/customers/' + second.id, {
+        __v: second.__v, rentals: second.rentals.map(item => item.machineId === 'CRUD-SECOND' ? item :
+          { ...item, status: 'Returned', returnDate: '2026-12-20' })
+      });
+      assert.equal((await expectApi(200, 'GET', '/local/machines')).find(row => row.id === id).availableInYard, 0);
+      await expectApi(200, 'PUT', '/local/customers/' + second.id, {
+        __v: externalReturned.__v, rentals: externalReturned.rentals.map(item => ({ ...item, status: 'Returned' }))
+      });
+      await expectApi(200, 'DELETE', '/local/customers/' + second.id);
+      const legacyEdit = await measure('Projected customer rental edit', () =>
+        expectApi(200, 'PUT', '/local/customers/' + fixture.id, {
+          __v: fixture.__v ?? 0, rentals: fixture.rentals.map((rental, n) => n === 0 ? { ...rental, rentRate: 550 } : rental)
+        }));
+      const persisted = await Customer.collection.findOne({ id: fixture.id });
+      assert.equal(persisted.legacyAttachment, customerRows[0].legacyAttachment);
+      assert.equal(persisted.rentals[0].legacyRentalField, customerRows[0].rentals[0].legacyRentalField);
+      assert.equal(persisted.rentals[0].returnDetails.legacyCode, 'preserve');
+      assert.equal(legacyEdit.rentals[0].rentRate, 550);
+      await measure('Customer archive', () => expectApi(200, 'PUT', '/local/customers/' + fixture.id, { isArchived: true, __v: legacyEdit.__v }));
+      const updated = await Customer.collection.findOne({ id: fixture.id });
+      await expectApi(200, 'PUT', '/local/customers/' + fixture.id, { isArchived: false, __v: updated.__v });
+      const returned = await expectApi(200, 'PUT', '/local/customers/' + newId, {
+        rentals: [{ ...current.rentals[0], status: 'Returned', returnDate: '2026-12-20' }], __v: current.__v
+      });
+      assert.equal(returned.rentals[0].status, 'Returned');
+      await expectApi(200, 'DELETE', '/local/customers/' + newId);
+      await expectApi(200, 'DELETE', '/local/machines/' + id);
+    } finally {
+      await Customer.collection.deleteMany({ id: { $in: [...customerIds, newId, anotherId] } });
+      await Machine.collection.deleteMany({ id: { $in: [id, historical] } });
+    }
+  });
+
   test('closing a rental-ledger request cancels its outstanding reads', { timeout: 5000 }, async t => {
     const store = require('../data/store');
     let entered;
@@ -1021,6 +1141,48 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
     assert.equal(expense.date, '2026-11-13');
     assert.equal((await expectApi(200, 'GET', '/local/expenses'))[0].date, expense.date);
   });
+  test('Local financial and partner CRUD and Global client management persist without stock changes', async () => {
+    const stockBefore = await expectApi(200, 'GET', '/local/machines');
+    await expectApi(201, 'POST', '/local/customers', { id: 'CRUD-FIXTURE', name: 'Fixture customer for payment' });
+    const payKey = randomUUID();
+    const paymentBody = { id: 'CRUD-PAYMENT', customerId: 'CRUD-FIXTURE', month: 'December 2026', date: '2026-12-20', amount: 1000 };
+    const payment = await expectApi(201, 'POST', '/local/payments', paymentBody, { key: payKey });
+    assert.equal((await expectApi(201, 'POST', '/local/payments', paymentBody, { key: payKey })).id, payment.id);
+    await expectApi(200, 'PUT', '/local/payments/' + payment.id, { amount: 1500, __v: payment.__v });
+    await expectApi(409, 'PUT', '/local/payments/' + payment.id, { amount: 1600, __v: payment.__v });
+    assert.equal((await expectApi(200, 'GET', '/local/payments')).find(row => row.id === payment.id).amount, 1500);
+    await expectApi(200, 'DELETE', '/local/payments/' + payment.id);
+    assert.ok(!(await expectApi(200, 'GET', '/local/payments')).some(row => row.id === payment.id));
+    await expectApi(200, 'DELETE', '/local/customers/CRUD-FIXTURE');
+    const expense = await expectApi(201, 'POST', '/local/expenses', {
+      id: 'CRUD-EXPENSE', title: 'Fixture operating expense', date: '2026-12-20', amount: 500, type: 'Operations'
+    });
+    await expectApi(200, 'PUT', '/local/expenses/' + expense.id, { amount: 650, __v: expense.__v });
+    assert.equal((await expectApi(200, 'GET', '/local/expenses')).find(row => row.id === expense.id).amount, 650);
+    await expectApi(200, 'DELETE', '/local/expenses/' + expense.id);
+    const partner = await expectApi(201, 'POST', '/local/partners', { id: 'CRUD-PARTNER', name: 'Fixture partner' });
+    const purchase = { id: 'PUR-FIXTURE', date: '2026-12-20', itemDescription: 'Fixture part', qty: 2, unitPrice: 100, total: 200 };
+    const ledger = await expectApi(200, 'PUT', '/local/partners/' + partner.id, {
+      __v: partner.__v, purchases: [purchase],
+      returns: [{ id: 'RET-FIXTURE', date: '2026-12-20', itemDescription: 'Fixture part', qty: 1, unitPrice: 100, total: 100 }],
+      payments: [{ id: 'PAY-FIXTURE', date: '2026-12-20', amount: 100 }]
+    });
+    await expectApi(409, 'PUT', '/local/partners/' + partner.id, { purchases: [] });
+    const persisted = (await expectApi(200, 'GET', '/local/partners')).find(row => row.id === partner.id);
+    assert.equal(persisted.purchases[0].total, 200);
+    assert.equal(persisted.returns[0].total, 100);
+    assert.equal(persisted.payments[0].amount, 100);
+    await expectApi(200, 'PUT', '/local/partners/' + partner.id, { __v: ledger.__v, purchases: [], returns: [], payments: [] });
+    await expectApi(200, 'DELETE', '/local/partners/' + partner.id);
+    const client = await expectApi(201, 'POST', '/global/clients', {
+      id: 'CRUD-GLOBAL-CLIENT', code: 'CRUD-GLOBAL-CLIENT', name: 'Fixture global client'
+    });
+    await expectApi(200, 'PUT', '/global/clients/' + client.id, { name: 'Updated fixture global client' });
+    assert.equal((await expectApi(200, 'GET', '/global/clients')).find(row => row.id === client.id).name, 'Updated fixture global client');
+    await expectApi(200, 'DELETE', '/global/clients/' + client.id);
+    assert.deepEqual(await expectApi(200, 'GET', '/local/machines'), stockBefore);
+  });
+
   test('operator index preflight and reconciliation CLI read the disposable database without changing it', async () => {
     const run = script => promisify(execFile)(process.execPath, script, { windowsHide: true });
     const scripts = path.join(__dirname, '..', 'scripts');
@@ -2059,6 +2221,108 @@ describe('disposable MongoDB replica set', { skip: !executable }, () => {
         await delay(300);
         assert.equal(await browser.evaluate(value('M-BROWSER-RACE')), '43');
         assert.equal((await globalStock('M-STABLE')).grossStock, 46);
+      } finally {
+        await browser.stop();
+      }
+    });
+
+  test('Chromium customer registration and return survive failed and uncertain responses',
+    { skip: !process.env.ERP_TEST_CHROMIUM, timeout: 55000 }, async () => {
+      const { startBrowser } = require('../test-support/chromiumSmoke');
+      const { user, token } = await expectApi(200, 'POST', '/auth/login', {
+        role: 'ADMIN', path: 'local', password: process.env.ADMIN_INITIAL_PASSWORD
+      });
+      const browser = await startBrowser(process.env.ERP_TEST_CHROMIUM, path.join(directory, 'local-crud-browser'));
+      const name = 'Browser CRUD Fixture';
+      const machineId = 'BROWSER-CRUD-YARD';
+      const rentalId = 'BROWSER-CRUD-RENTAL';
+      const setInput = async (selector, value) => {
+        await browser.waitFor(`Boolean(document.querySelector(${JSON.stringify(selector)}))`);
+        await browser.evaluate(`(() => {
+          const input = document.querySelector(${JSON.stringify(selector)});
+          Object.getOwnPropertyDescriptor(input instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+      };
+      try {
+        await browser.command('Page.addScriptToEvaluateOnNewDocument', { source:
+          `sessionStorage.setItem('consortium_erp_user', ${JSON.stringify(JSON.stringify(user))});
+           sessionStorage.setItem('consortium_erp_token', ${JSON.stringify(token)});
+           sessionStorage.setItem('consortium_erp_path', 'local');` });
+        await browser.command('Page.navigate', { url: base.replace(/\/api$/, '') });
+        await browser.click('Clients & Fleet Directory');
+        await browser.waitFor("!document.body.innerText.includes('Read-only snapshot')");
+        await browser.click('Add Client');
+        await setInput('input[placeholder="e.g. Serandib Fashion Garments"]', name);
+        await setInput('input[placeholder="e.g. CUST-024"]', 'BROWSER-CRUD-CODE');
+        await browser.evaluate(`(() => {
+          const original = window.fetch.bind(window);
+          window.createKeys = [];
+          window.fetch = (url, options) => {
+            if (String(url).endsWith('/local/customers') && options?.method === 'POST') {
+              window.createKeys.push(options.headers['Idempotency-Key']);
+              if (window.createKeys.length === 1) return Promise.resolve(new Response('{"success":false,"message":"Fixture temporary timeout"}', { status: 504 }));
+            }
+            return original(url, options);
+          };
+        })()`);
+        await browser.evaluate("document.querySelector('input[placeholder=\"e.g. Serandib Fashion Garments\"]').closest('form').querySelector('button[type=submit]').click()");
+        await browser.waitFor("document.body.innerText.includes('Fixture temporary timeout')");
+        assert.equal(await browser.evaluate("document.querySelector('input[placeholder=\"e.g. Serandib Fashion Garments\"]').value"), name);
+        await browser.waitFor("!document.body.innerText.includes('Read-only snapshot')");
+        await browser.evaluate("document.querySelector('input[placeholder=\"e.g. Serandib Fashion Garments\"]').closest('form').querySelector('button[type=submit]').click()");
+        await browser.waitFor("!document.body.innerText.includes('Register New Apparel Client')");
+        const keys = await browser.evaluate('window.createKeys');
+        assert.equal(keys.length, 2);
+        assert.equal(keys[0], keys[1]);
+        const customer = (await expectApi(200, 'GET', '/local/customers')).find(row => row.name === name);
+        assert.ok(customer);
+        await expectApi(201, 'POST', '/local/machines', { id: machineId, machineCode: machineId, brand: 'Test', model: machineId, totalYardStock: 1 });
+        await expectApi(200, 'PUT', '/local/customers/' + customer.id, { __v: customer.__v ?? 0, rentals: [
+          { machineId: rentalId, yardMachineId: machineId, inventorySource: 'YARD', model: machineId,
+            serialNumber: 'BROWSER-CRUD-SN', status: 'Active', rentRate: 500 }
+        ] });
+        await browser.evaluate("window.dispatchEvent(new Event('online'))");
+        await browser.click('Equipment Returns');
+        await browser.click('Process Return');
+        const customerSelect = `[...document.querySelectorAll('select')].find(s => [...s.options].some(o => o.value === ${JSON.stringify(customer.id)}))`;
+        await browser.waitFor(`Boolean(${customerSelect})`);
+        await browser.evaluate(`(() => {
+          const select = ${customerSelect};
+          select.value = ${JSON.stringify(customer.id)};
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await browser.waitFor(`[...document.querySelectorAll('select')].some(s => s.value === ${JSON.stringify(rentalId)})`);
+        await browser.evaluate(`(() => {
+          const original = window.fetch.bind(window);
+          window.returnKeys = [];
+          window.fetch = async (url, options) => {
+            if (String(url).endsWith('/local/customers/' + ${JSON.stringify(customer.id)}) && options?.method === 'PUT') {
+              window.returnKeys.push(options.headers['Idempotency-Key']);
+              const result = await original(url, options);
+              if (window.returnKeys.length === 1 && result.ok) return new Response('{"success":false,"message":"Fixture lost response"}', { status: 504 });
+              return result;
+            }
+            return original(url, options);
+          };
+        })()`);
+        await browser.evaluate("[...document.querySelectorAll('button[type=submit]')].find(button => button.textContent.includes('Confirm Return & Issue Official Return Note')).click()");
+        await browser.waitFor("document.body.innerText.includes('Fixture lost response')");
+        assert.equal(await browser.evaluate("document.body.innerText.toLowerCase().includes('machinery return & fleet de-hire authorization')"), false);
+        await browser.waitFor("!document.body.innerText.includes('Read-only snapshot')");
+        await browser.evaluate("[...document.querySelectorAll('button[type=submit]')].find(button => button.textContent.includes('Confirm Return & Issue Official Return Note')).click()");
+        await browser.waitFor("document.body.innerText.toLowerCase().includes('machinery return & fleet de-hire authorization')");
+        const returnKeys = await browser.evaluate('window.returnKeys');
+        assert.equal(returnKeys.length, 2);
+        assert.equal(returnKeys[0], returnKeys[1]);
+        const saved = await expectApi(200, 'GET', '/local/customers/' + customer.id);
+        assert.equal(saved.rentals[0].status, 'Returned');
+        assert.equal((await expectApi(200, 'GET', '/local/machines')).find(row => row.id === machineId).availableInYard, 1);
+        await browser.command('Page.reload');
+        await browser.click('Equipment Returns');
+        await browser.click('All Periods');
+        await browser.waitFor("document.querySelector('main')?.innerText.includes('BROWSER-CRUD-YARD')");
       } finally {
         await browser.stop();
       }
